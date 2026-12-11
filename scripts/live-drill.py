@@ -24,7 +24,8 @@ in the ignored local file; production.sample.json shows the shape):
   upload_url       an https URL that accepts a POST (a public echo service)
   key_file         the hub admin key (line 1), mode 0600
   ca_file          the hub CA
-Exit 0 when every path paged and reached the phone, 1 otherwise.
+Exit 0 when every path paged and reached the phone, or when a powered-off
+dependency skipped or interrupted the drill; 1 for a failure on running machines.
 """
 
 from __future__ import annotations
@@ -42,7 +43,7 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 ROW_ID = "ominull.live-drill"
 SCAN_PORTS = 40           # above the port-sweep floor (30 distinct ports in 10 s)
@@ -125,7 +126,16 @@ def vm_running(alias: str, vm: int) -> bool:
     return "status: running" in ssh(alias, f"qm status {vm}")
 
 
-def off_dependency(cfg: dict[str, Any]) -> str | None:
+def aico_url() -> str:
+    return (os.environ.get("AICO_WEB_URL") or f"http://127.0.0.1:{os.environ.get('AICO_WEB_PORT') or '3002'}").rstrip("/")
+
+
+class OffDependency(NamedTuple):
+    reason: str
+    lab_stopped: bool = False
+
+
+def off_dependency(cfg: dict[str, Any], include_vm: bool = False) -> OffDependency | None:
     """Use managed power state, never an SSH/network error, to identify an off dependency."""
     node = cfg.get("proxmox_node")
     if not node:
@@ -134,15 +144,30 @@ def off_dependency(cfg: dict[str, Any]) -> str | None:
                             check=True, capture_output=True, text=True, timeout=60)
     for row in json.loads(status.stdout)["rows"]:
         if row.get("machine") == node and row.get("shown", row.get("state")) == "off":
-            return f"Proxmox host {node} is powered off"
-    inventory = subprocess.run(["aico", "machines", "--json"], check=True,
-                               capture_output=True, text=True, timeout=60)
-    for machine in json.loads(inventory.stdout)["machines"]:
-        guest_state = machine.get("guest") or {}
-        if (guest_state.get("node") == node and guest_state.get("kind") == "ct"
-                and guest_state.get("vmid") == int(cfg["lxc_id"]) and guest_state.get("state") == "stopped"):
-            return f"hub {machine['name']} is powered off"
-    return None
+            return OffDependency(f"Proxmox host {node} is powered off", lab_stopped=True)
+    # The ordinary machines CLI caches power state. A fresh read is required
+    # both before a run and after a dependency may have switched off.
+    with urllib.request.urlopen(f"{aico_url()}/api/machines/guests?fresh=1", timeout=60) as response:  # noqa: S310 (configured Aico)
+        inventory = json.load(response)
+    if not isinstance(inventory, dict) or inventory.get("failure") or not isinstance(inventory.get("items"), list):
+        return None
+    hub_off = None
+    for machine in inventory["items"]:
+        if not isinstance(machine, dict) or machine.get("node") != node or machine.get("state") != "stopped":
+            continue
+        if machine.get("kind") == "ct" and machine.get("vmid") == int(cfg["lxc_id"]):
+            hub_off = OffDependency(f"hub {machine.get('machine') or cfg['lxc_id']} is powered off")
+        if include_vm and machine.get("kind") == "vm" and machine.get("vmid") == int(cfg["drill"]["vm"]):
+            return OffDependency(f"lab guest {machine.get('machine') or cfg['drill']['vm']} is powered off", lab_stopped=True)
+    return hub_off
+
+
+def off_after_failure(cfg: dict[str, Any], include_vm: bool = False) -> OffDependency | None:
+    # Unknown power state must not replace the failure that triggered this read.
+    try:
+        return off_dependency(cfg, include_vm)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def wait_agent(hub: Hub, endpoint_id: str, after: dt.datetime, limit_s: int = 600) -> None:
@@ -186,7 +211,7 @@ def phone_state(incident: str, since: dt.datetime) -> str:
 
 
 def post_status(state: str, meaning: str, now: dt.datetime) -> None:
-    aico = os.environ.get("AICO_WEB_URL", "http://127.0.0.1:3002").rstrip("/")
+    aico = aico_url()
     row = {"id": ROW_ID, "what": "Monthly OmniNull live drill: every paging path reaches the phone", "kind": "check",
            "machine": socket.gethostname().split(".")[0].lower(), "project": "ominull", "state": state,
            "meaning": meaning[:800], "last_run": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -197,7 +222,8 @@ def post_status(state: str, meaning: str, now: dt.datetime) -> None:
         r.read()
 
 
-def run(cfg: dict[str, Any], keep_vm: bool) -> tuple[bool, str]:
+def run(cfg: dict[str, Any], keep_vm: bool) -> tuple[bool | None, str]:
+    """Return True for passed, False for failed, None for interrupted by power-off."""
     d = cfg["drill"]
     alias, lxc, vm, ep_id = cfg["ssh_alias"], int(cfg["lxc_id"]), int(d["vm"]), d["endpoint"]
     for v in (ep_id, d["decoy_name"], d["lab_decoy"], d["scan_target"]):
@@ -208,6 +234,8 @@ def run(cfg: dict[str, Any], keep_vm: bool) -> tuple[bool, str]:
         raise ValueError("upload_url must be https")
     hub = Hub(cfg["hub_base_url"], d["key_file"], d["ca_file"])
     started, start = False, None
+    vm_seen_running = False
+    off = None
     result: dict[str, str] = {}
     upload_ips: set[str] = set()
     stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%d%H%M%S")
@@ -225,12 +253,14 @@ def run(cfg: dict[str, Any], keep_vm: bool) -> tuple[bool, str]:
     side = lambda a: (a["endpoint_id"] == ep_id and a.get("dst_ip") == d["scan_target"]  # noqa: E731
                       and a["anomaly_type"] in ("LAB_ESCAPE", "DECOY_TOUCH", "PORT_SCAN_RECON"))
     try:
-        if not vm_running(alias, vm):
+        vm_seen_running = vm_running(alias, vm)
+        if not vm_seen_running:
             log(f"starting lab guest {vm}")
             boot = dt.datetime.now(dt.UTC)
-            started = True
             subprocess.run(["aico", "vm", "start", str(vm), "--hours", "1", "--reason", "OmniNull monthly live drill"],
                            check=True, timeout=180)
+            started = True
+            vm_seen_running = True
             wait_agent(hub, ep_id, boot)
         start = dt.datetime.now(dt.UTC).replace(microsecond=0)
         line_mb = float(hub.call("/api/v1/detection/tuning")["tuning"].get("new_dest_upload_mb") or 1)
@@ -266,23 +296,38 @@ def run(cfg: dict[str, Any], keep_vm: bool) -> tuple[bool, str]:
             if all(v == "sent" for v in result.values()) or time.monotonic() > deadline:
                 break
             time.sleep(20)
+    except Exception as e:  # noqa: BLE001 (preserve the error alongside cleanup results)
+        result["during the drill"] = f"{type(e).__name__}: {str(e)[:300]}"
     finally:
         problems = []
+        if any(why != "sent" for why in result.values()):
+            off = off_after_failure(cfg, include_vm=vm_seen_running)
         if start is not None:
             try:
                 clean_up(hub, alias, lxc, ep_id, start, lambda a: side(a) or any(m(a) for m in want.values()))
             except Exception as e:  # noqa: BLE001 (reported on the row; the guest still goes down)
                 problems.append(f"clean-up failed ({type(e).__name__}: {str(e)[:200]})")
+        # Read before our own shutdown, which must never hide a real failure.
+        if problems and off is None:
+            off = off_after_failure(cfg, include_vm=vm_seen_running)
+        if off is not None and off.lab_stopped:
+            # An external stop ends our ownership of this instance, even if
+            # someone starts the same VM again while cleanup is in progress.
+            started = False
         if started and not keep_vm:
             try:
                 subprocess.run(["aico", "vm", "shutdown", str(vm)], timeout=180, check=True)
             except Exception as e:  # noqa: BLE001
                 problems.append(f"guest {vm} not shut down ({type(e).__name__})")
+                if off is None:
+                    off = off_after_failure(cfg)
         if problems:
             result["after the drill"] = "; ".join(problems)
 
     failed = {p: why for p, why in result.items() if why != "sent"}
-    day = f"{start:%Y-%m-%d}"
+    day = f"{start or dt.datetime.now(dt.UTC):%Y-%m-%d}"
+    if off is not None:
+        return None, f"Drill interrupted {day}: {off.reason}. " + "; ".join(f"{p}: {why}" for p, why in result.items())
     if not failed:
         return True, f"Drill passed {day}: decoy touch, port sweep, upload to a new place and canary credential each paged and reached the phone."
     return False, f"Drill failed {day}: " + "; ".join(f"{p}: {why}" for p, why in failed.items())
@@ -324,26 +369,24 @@ def main() -> int:
     args = ap.parse_args()
     now = dt.datetime.now(dt.UTC).replace(microsecond=0)
     cfg = None
-    off = None
     try:
         cfg = load_config(Path(args.config))
         off = off_dependency(cfg)
-        ok, meaning = run(cfg, args.keep_vm) if off is None else (False, "")
+        if off is None:
+            ok, meaning = run(cfg, args.keep_vm)
+        else:
+            ok, meaning = None, f"Drill skipped {now:%Y-%m-%d}: {off.reason}. Paging paths were not tested."
     except Exception as e:  # the row says what broke; the routine shows failed
         ok, meaning = False, f"Drill failed {now:%Y-%m-%d}: {type(e).__name__}: {str(e)[:300]}"
-    if not ok and off is None and cfg is not None:
-        # A dependency may have powered off during the drill. If power state
-        # cannot be checked, retain the original failure instead of hiding it.
-        try:
-            off = off_dependency(cfg)
-        except Exception:  # noqa: BLE001
-            pass
-    if off is not None:
-        meaning = f"Drill skipped {now:%Y-%m-%d}: {off}. Paging paths were not tested."
-    state = "off" if off is not None else ("ok" if ok else "failed")
+    if ok is False and cfg is not None:
+        # This also covers an initialization failure before run's cleanup scope.
+        off = off_after_failure(cfg)
+        if off is not None:
+            ok, meaning = None, f"Drill interrupted {now:%Y-%m-%d}: {off.reason}. {meaning}"
+    state = "off" if ok is None else ("ok" if ok else "failed")
     post_status(state, meaning, dt.datetime.now(dt.UTC).replace(microsecond=0))
-    log(("skipped: " if off is not None else ("ok: " if ok else "failed: ")) + meaning)
-    return 0 if ok or off is not None else 1
+    log(("skipped: " if ok is None else ("ok: " if ok else "failed: ")) + meaning)
+    return 1 if ok is False else 0
 
 
 if __name__ == "__main__":
