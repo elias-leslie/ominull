@@ -19,7 +19,7 @@ screen/viewer/Cargo.lock; their license files ship with each crate's source
     3.11.0, ppv-lite86 0.2.21, proc-macro2 1.0.107, quote 1.0.47, rand 0.9.5,
     rand_chacha 0.9.0, rand_core 0.9.5, rustls-pki-types 1.15.0, scoped-tls
     1.0.1, serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json
-    1.0.154, sha1 0.10.7, shlex 2.0.1, smallvec 1.16.3, smol_str 0.2.2,
+    1.0.157, sha1 0.10.7, shlex 2.0.1, smallvec 1.16.3, smol_str 0.2.2,
     softbuffer 0.4.8, syn 2.0.119, syn 3.0.9, thiserror 1.0.69, thiserror
     2.0.21, thiserror-impl 1.0.69, thiserror-impl 2.0.21, tungstenite 0.29.0,
     typenum 1.20.1, unicode-segmentation 1.13.3, version_check 0.9.5,
@@ -43,7 +43,7 @@ screen/viewer/Cargo.lock; their license files ship with each crate's source
     zune-jpeg 0.5.15
 
   Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT:
-    linux-raw-sys 0.12.1, linux-raw-sys 0.4.15, rustix 0.38.44, rustix 1.1.5
+    linux-raw-sys 0.12.1, linux-raw-sys 0.4.15, rustix 0.38.44, rustix 1.1.6
 
   ISC:
     libloading 0.8.9, rustls-webpki 0.103.15, untrusted 0.9.0
@@ -81,7 +81,7 @@ crates, pinned in screen/Cargo.lock (the helper) and screen/wire/Cargo.lock:
 
   MIT OR Apache-2.0:
     serde 1.0.229, serde_core 1.0.229, serde_derive 1.0.229, serde_json
-    1.0.154, itoa 1.0.18, proc-macro2 1.0.107, quote 1.0.47, syn 2.0.119,
+    1.0.157, itoa 1.0.18, proc-macro2 1.0.107, quote 1.0.47, syn 2.0.119,
     windows 0.62.2, windows-core, windows-implement, windows-interface,
     windows-link, windows-result, windows-strings, windows-collections,
     windows-future, windows-numerics, windows-threading (Microsoft)

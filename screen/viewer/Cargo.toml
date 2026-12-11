@@ -39,7 +39,7 @@ rustls = { version = "=0.23.46", default-features = false, features = ["ring", "
 rustls-pki-types = { version = "=1.15.0", features = ["std"] }
 # JSON control frames and the stdin handshake. MIT OR Apache-2.0.
 serde = { version = "=1.0.229", features = ["derive"] }
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 # Toolbar text. MIT.
 font8x8 = { version = "=0.3.1", default-features = false }
 
