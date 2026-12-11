@@ -10,6 +10,8 @@ Aico after the drill began and was sent to the phone. It then resolves every
 finding it raised as a drill, closes the "Was this you?" asks they raised, forgets the place it uploaded to (so next month
 it is new again), shuts the guest down if it started it, and posts a Status
 row: drill passed or failed, with the date.
+If the Proxmox host or hub is known to be powered off, it records a skipped
+drill without starting guests or claiming the paging paths passed.
 
     live-drill.py [--config scripts/st_extension/production.local.json] [--keep-vm]
 
@@ -121,6 +123,26 @@ def guest(alias: str, vm: int, script: str, timeout: int = 120) -> str:
 
 def vm_running(alias: str, vm: int) -> bool:
     return "status: running" in ssh(alias, f"qm status {vm}")
+
+
+def off_dependency(cfg: dict[str, Any]) -> str | None:
+    """Use managed power state, never an SSH/network error, to identify an off dependency."""
+    node = cfg.get("proxmox_node")
+    if not node:
+        return None
+    status = subprocess.run(["st", "status", "--kind", "machine", "--all", "--json"],
+                            check=True, capture_output=True, text=True, timeout=60)
+    for row in json.loads(status.stdout)["rows"]:
+        if row.get("machine") == node and row.get("shown", row.get("state")) == "off":
+            return f"Proxmox host {node} is powered off"
+    inventory = subprocess.run(["aico", "machines", "--json"], check=True,
+                               capture_output=True, text=True, timeout=60)
+    for machine in json.loads(inventory.stdout)["machines"]:
+        guest_state = machine.get("guest") or {}
+        if (guest_state.get("node") == node and guest_state.get("kind") == "ct"
+                and guest_state.get("vmid") == int(cfg["lxc_id"]) and guest_state.get("state") == "stopped"):
+            return f"hub {machine['name']} is powered off"
+    return None
 
 
 def wait_agent(hub: Hub, endpoint_id: str, after: dt.datetime, limit_s: int = 600) -> None:
@@ -301,13 +323,27 @@ def main() -> int:
     ap.add_argument("--keep-vm", action="store_true", help="leave the lab guest running if the drill started it")
     args = ap.parse_args()
     now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+    cfg = None
+    off = None
     try:
-        ok, meaning = run(load_config(Path(args.config)), args.keep_vm)
+        cfg = load_config(Path(args.config))
+        off = off_dependency(cfg)
+        ok, meaning = run(cfg, args.keep_vm) if off is None else (False, "")
     except Exception as e:  # the row says what broke; the routine shows failed
         ok, meaning = False, f"Drill failed {now:%Y-%m-%d}: {type(e).__name__}: {str(e)[:300]}"
-    post_status("ok" if ok else "failed", meaning, dt.datetime.now(dt.UTC).replace(microsecond=0))
-    log(("ok: " if ok else "failed: ") + meaning)
-    return 0 if ok else 1
+    if not ok and off is None and cfg is not None:
+        # A dependency may have powered off during the drill. If power state
+        # cannot be checked, retain the original failure instead of hiding it.
+        try:
+            off = off_dependency(cfg)
+        except Exception:  # noqa: BLE001
+            pass
+    if off is not None:
+        meaning = f"Drill skipped {now:%Y-%m-%d}: {off}. Paging paths were not tested."
+    state = "off" if off is not None else ("ok" if ok else "failed")
+    post_status(state, meaning, dt.datetime.now(dt.UTC).replace(microsecond=0))
+    log(("skipped: " if off is not None else ("ok: " if ok else "failed: ")) + meaning)
+    return 0 if ok or off is not None else 1
 
 
 if __name__ == "__main__":
