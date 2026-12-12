@@ -45,15 +45,18 @@ any outstanding release requirements visible until proved.
   store and transactional redemption. An invitation cannot replace an
   unrelated endpoint. Only an explicit single-use pin can recover an ID
   owned by the same client.
-- Assets separates enrollment, authenticated identity, certificate proof
+- The Assets page separates enrollment, authenticated identity, certificate proof
   and scan observations. Certificate checks run on demand. Incident actions
   match the endpoint and client. Bulk results, pending requests, stale
   reports, refusals and conflicting reports stay visible.
-- The isolated install test used a fresh hub, the prior signed Linux package,
-  simulated package service management and synthetic traffic over mutual TLS.
-  Manual and push paths completed setup and kept proof after restart. The push
-  test substituted a local shell for SSH. Hosted tests used fixture identity
-  services. Windows checks used package inspection, PowerShell and Wine.
+- Manual and SSH installs completed setup and kept certificate evidence
+  after restart. The isolated Linux test ran the hub as an unprivileged
+  service with read-only configuration. Push used OpenSSH over loopback
+  and verified the previous signed agent package. Service management was
+  simulated. A test client sent synthetic traffic over mutual TLS.
+- Hosted checks used a test identity provider. Windows checks used package
+  inspection, PowerShell and Wine. The console passed the browser suite.
+  The install sheet and SSH command fit a 320-pixel viewport.
 
 ## Performance evidence
 
@@ -78,8 +81,8 @@ before introducing a summary view or changing retention.
 
 ## Release evidence still needed
 
-- Exercise a signed release on a clean systemd host and a hosted client
-  network, including a real SSH connection and off-network agent route.
+- Exercise the new signed build on a clean systemd host and a hosted client
+  network. Push to a separate machine and verify off-network agent traffic.
 - Verify Windows install, service restart, isolation, recovery, release and
   certificate retry on native Windows. Follow the outstanding timed and
   moved-hub checks in [Trust fabric](TRUST_FABRIC.md).
