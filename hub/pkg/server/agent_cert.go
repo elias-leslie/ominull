@@ -111,7 +111,7 @@ func agentCertRenewalReason(st storage.AgentCertState, leaf *x509.Certificate, c
 	if !credentialAuthed {
 		return ""
 	}
-	if requested && (st.SeenAt.IsZero() || st.SeenAt.Before(st.RenewRequestedAt)) {
+	if requested && agentCertRenewalState(st) != "replaced" {
 		return "requested"
 	}
 	if !st.NotAfter.IsZero() && !now.Before(st.NotAfter) {

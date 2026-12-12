@@ -34,6 +34,7 @@ esac
 case "$MODE" in
   service-*)
     if [[ "$*" == *"bash -s" ]]; then
+      : > agent.conf
       { printf '%s\n' "hostname() { echo Node; }; set -eu; for f in $PWD/${probe#*/etc/ominull/}"; cat; } | bash -s
     else
       { printf '%s\n' "try { \$ErrorActionPreference='Stop'; [Console]::WriteLine${probe#*\[Console\]::WriteLine}"; cat; } | "$FAKE_PWSH" -NoLogo -NoProfile -NonInteractive -Command -

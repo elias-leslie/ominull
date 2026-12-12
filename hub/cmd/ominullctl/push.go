@@ -23,6 +23,7 @@ import (
 // script blocks. Only the ready and completion records cross back to the CLI.
 const linuxProbe = `set -eu; (( EUID == 0 )) || exit 1; ` +
 	`for f in /etc/ominull/{agent.conf,agent.key,client.key,client.crt}; do ` +
+	`if [[ "$f" == */agent.conf && -f "$f" && ! -L "$f" && ! -s "$f" ]]; then continue; fi; ` +
 	`if [[ -e "$f" || -L "$f" ]]; then echo OMINULL_EXISTS; exit 1; fi; done; ` +
 	`echo "OMINULL_READY:$(hostname)"; IFS= read -r ENROLLMENT_CODE || exit 1`
 

@@ -409,10 +409,16 @@ func TestAgentCertWindowAndRenewalEvidence(t *testing.T) {
 		t.Fatalf("old leaf satisfied a request: %q", got)
 	}
 	st.OfferedAt = now.Add(-time.Second)
+	if got := agentCertRenewalReason(st, nil, true, now.Add(2*time.Hour), window, time.Hour); got != "requested" {
+		t.Fatal("old proof suppressed retry of a lost offer")
+	}
 	if got := agentCertRenewalState(st); got != "offered" {
 		t.Fatalf("old leaf satisfied an offer: %q", got)
 	}
 	st.IssuedAt = now.Truncate(time.Second)
+	if got := agentCertRenewalReason(st, nil, true, now.Add(2*time.Hour), window, time.Hour); got != "" {
+		t.Fatal("retried after replacement")
+	}
 	if got := agentCertRenewalState(st); got != "replaced" {
 		t.Fatalf("new leaf missed: %q", got)
 	}
