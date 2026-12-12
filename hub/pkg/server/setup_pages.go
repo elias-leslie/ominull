@@ -2,11 +2,6 @@ package server
 
 import "encoding/json"
 
-// diagnosticsRendererJS draws the setup/status checks. It was maintained as
-// two verbatim copies - one in the setup wizard, one in the status page - and
-// a change to either was a change somebody had to remember to make twice.
-// Both pages load the same stylesheet and render the same payload from
-// /api/v1/setup/status, so there is one renderer.
 const diagnosticsRendererJS = `  function renderChecks(box,body,compact){
     box.textContent="";
     function node(tag,cls,text){var out=document.createElement(tag);if(cls)out.className=cls;if(text!==undefined)out.textContent=text;return out;}
@@ -22,22 +17,16 @@ const diagnosticsRendererJS = `  function renderChecks(box,body,compact){
       var card=node("article","diag");card.dataset.state=item.state||"not_configured";
       card.appendChild(node("span","diag-mark",item.state==="pass"?"\u2713":item.state==="fail"?"\u00d7":item.state==="warn"?"!":"\u2013"));
       var copy=node("div");copy.appendChild(node("h3","",item.title||"Check"));copy.appendChild(node("p","",item.summary||"No result"));
-      /* Evidence was carried in the payload and drawn nowhere, so the figures
-         a check gathered - which key set answered, when an assertion last
-         verified - reached the API and stopped there. */
       if(item.evidence)copy.appendChild(node("p","evidence",item.evidence));
       if(item.remediation)copy.appendChild(node("p","remediation",item.remediation));
       card.appendChild(copy);
-      var important=item.state==="fail"||item.id==="heartbeats"||item.id==="telemetry";
+      var important=item.state==="fail"||item.id==="heartbeats"||item.id==="telemetry"||item.id==="response_trust";
       (compact&&!important?other:grid).appendChild(card);
     });
     box.append(summary,grid);
     if(other.childElementCount){details.appendChild(other);box.appendChild(details);}
   }`
 
-// setupWizardDocument keeps first-run setup as an actual staged workflow. The
-// old page placed every setting and diagnostic in one unscrollable document;
-// this page makes network, security, installation, and proof separate tasks.
 func setupWizardDocument(csrf, version string, complete bool) ([]byte, string) {
 	nonce := newCSPNonce()
 	state, _ := json.Marshal(map[string]interface{}{"csrf": csrf, "complete": complete})
@@ -112,6 +101,12 @@ func setupWizardDocument(csrf, version string, complete bool) ([]byte, string) {
       </div>
       <div class="setup-actions"><button class="btn" data-back="2" type="button">Back</button><div><button id="setup-generate" class="btn btn-primary" type="button" disabled>Create installer</button><button class="btn" data-next="4" type="button">Verify agent</button></div></div>
       <div id="setup-installer" class="setup-message" aria-live="polite"></div>
+      <details id="setup-push" hidden>
+        <summary>Push to one computer over SSH</summary>
+        <p>Use an authorized hub CLI with a known SSH host. Replace the login and HOST. Linux needs passwordless sudo or root without --sudo. Windows needs an administrator.</p>
+        <pre id="push-command" class="cmd"></pre>
+        <p>Push creates its own one-use invitation. After the install, check the heartbeat and traffic in Verify.</p>
+      </details>
     </section>
     <section class="setup-step" data-step="4" hidden>
       <h2>Verify and finish</h2><p>Check for a current native agent heartbeat and recent traffic from the same machine. The local transport test uses a temporary identity. Open Traffic in the console to inspect the connection.</p>
@@ -187,9 +182,16 @@ func setupWizardDocument(csrf, version string, complete bool) ([]byte, string) {
     q("#cloudflare-fields").open=!!c.access_team;
     syncConditional();
   }
+  const push=q("#setup-push"),platform=q("#setup-platform"),role=q("#setup-role");
+  function showPush(){
+    q("#push-command").textContent="ominullctl enrol push --platform "+platform.value+" --role "+role.value+
+      (platform.value==="linux"?" --sudo user@HOST":" admin@HOST");
+  }
+  platform.onchange=role.onchange=showPush;
   form.oninput=event=>{
     installer.replaceChildren();
     if(!event.target.name)return;
+    push.hidden=true;
     dirty=true;
     generate.disabled=complete.disabled=true;
     message(q("#save-message"),"");
@@ -198,6 +200,7 @@ func setupWizardDocument(csrf, version string, complete bool) ([]byte, string) {
   async function load(){
     if(checking)return;
     checking=true;
+    push.hidden=true;
     generate.disabled=complete.disabled=true;
     const boxes=[q("#checks-preflight"),q("#checks-final"),q("#install-state")];
     for(const box of boxes)message(box,"Running checks…");
@@ -222,6 +225,7 @@ func setupWizardDocument(csrf, version string, complete bool) ([]byte, string) {
       else{
         message(boxes[2],"Agent URL · "+body.configuration.agent_url);
         generate.disabled=false;
+        showPush();push.hidden=false;
       }
       if(generate.disabled)installer.replaceChildren();
       complete.disabled=dirty||!configured||body.has_failures!==false;
@@ -262,7 +266,6 @@ func setupWizardDocument(csrf, version string, complete bool) ([]byte, string) {
     }
   };
   generate.onclick=async()=>{
-    const platform=q("#setup-platform"),role=q("#setup-role");
     generate.disabled=platform.disabled=role.disabled=true;
     message(installer,"Creating installer…");
     try{

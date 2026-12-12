@@ -61,3 +61,20 @@ func TestSetupTelemetryFindsCurrentPeerEvidence(t *testing.T) {
 	}
 	check()
 }
+
+func TestSignedResponseTrustIsSeparateFromTelemetry(t *testing.T) {
+	srv, store := setupTestServer(t)
+	defer store.Close()
+	srv.SetResponseEnabled(false)
+	if got := srv.checkResponseTrust(t.Context()); got.State != diagnostics.Warn || !strings.Contains(got.Evidence, "off") {
+		t.Fatalf("expected unsigned response warning: %+v", got)
+	}
+	keys, err := authorityOf(t, srv).auth.TrustKeys("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	signTrustBundle(t, srv, keys)
+	if got := srv.checkResponseTrust(t.Context()); got.State != diagnostics.Pass || !strings.Contains(got.Evidence, "off") {
+		t.Fatal("a signed bundle must not imply that evidence jobs are enabled")
+	}
+}

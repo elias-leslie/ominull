@@ -100,7 +100,7 @@ func TestFirstRunSetupConsumesLocalTokenAndUsesCSRFSession(t *testing.T) {
 		t.Fatalf("setup session did not open wizard (HTTP %d)", wizard.Code)
 	}
 	csrf := setupCSRFToken(t, wizard.Body.String())
-	for _, want := range []string{"data-step=\"0\"", "data-step=\"4\"", "checks-preflight", "setup-generate"} {
+	for _, want := range []string{"data-step=\"0\"", "data-step=\"4\"", "checks-preflight", "setup-generate", "ominullctl enrol push --platform"} {
 		if !strings.Contains(wizard.Body.String(), want) {
 			t.Errorf("setup wizard lacks %q", want)
 		}

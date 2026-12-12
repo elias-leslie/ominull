@@ -9,8 +9,22 @@ import (
 	"ominull/hub/pkg/diagnostics"
 )
 
-// An enrollment sets LastSeenAt, and an empty heartbeat refreshes it. Neither
-// establishes that an operator has a stored observation to investigate.
+func (s *Server) checkResponseTrust(ctx context.Context) diagnostics.Result {
+	const title = "Default client response keys"
+	routes := "Evidence collection and response jobs are off."
+	if s.responseEnabled {
+		routes = "Evidence collection and response jobs are enabled."
+	}
+	keys := s.trustKeys(ctx, "default")
+	if keys == nil {
+		return diag("response_trust", title, diagnostics.Warn, "The hub could not load response keys.", routes, "Check the grant signer before relying on containment.")
+	}
+	if keys.BundleSig == "" {
+		return diag("response_trust", title, diagnostics.Warn, "The current response keys have no valid release signature.", routes, "Sign the default client’s trust bundle with the release signer. Check the agent’s keys in Assets.")
+	}
+	return diag("response_trust", title, diagnostics.Pass, "The release signature covers the current response keys.", routes, "Confirm that each agent has pinned the keys before relying on containment.")
+}
+
 func (s *Server) checkSetupTelemetry(ctx context.Context) diagnostics.Result {
 	const title = "Agent traffic"
 	failed := func(summary, action string) diagnostics.Result {

@@ -10282,6 +10282,11 @@
         fact("Permission profile", profileControls(asset, t)),
         t.reported_at ? fact("Reported", stamp(parseTime(t.reported_at))) : []);
     }
+    var missing = arrayOf(t.missing_keys);
+    facts = facts.concat(fact("Response keys", t.trust_bundle === "signed" ? "Signed by the release key" :
+      t.trust_bundle === "unsigned" ? "Unsigned · check the client’s trust bundle" : "Signature unavailable"),
+      fact("Agent keys", t.verification !== "agent" ? "No agent report" :
+        missing.length ? "Missing · " + missing.join(", ") : t.keys || "Unknown"));
     var remote = null;
     if (state.remoteOff) {
       var off = remoteIsOff(ep.id);

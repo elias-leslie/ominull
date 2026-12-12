@@ -493,7 +493,7 @@ func (s *Server) handleStatusPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runDiagnostics(ctx context.Context) []diagnostics.Result {
-	checks := append(s.diagnosticChecks(), s.checkSetupTelemetry)
+	checks := append(s.diagnosticChecks(), s.checkSetupTelemetry, s.checkResponseTrust)
 	results := diagnostics.Runner{Timeout: 8 * time.Second, Limit: 4, Checks: checks}.Run(ctx)
 	cfg := s.setupConfiguration()
 	for i := range results {
