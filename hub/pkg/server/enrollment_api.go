@@ -6,15 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"ominull/hub/pkg/storage"
 )
-
-var enrollmentEndpointID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 
 func (s *Server) validateEnrollmentProfileTarget(kind, tenantID, locationID, endpointID string) error {
 	tenantID = strings.TrimSpace(tenantID)
@@ -49,7 +46,7 @@ func (s *Server) validateEnrollmentProfileTarget(kind, tenantID, locationID, end
 	if kind != "invitation" && endpointID != "" {
 		return errors.New("a reusable enrollment profile cannot pin every install to one endpoint id")
 	}
-	if endpointID != "" && !enrollmentEndpointID.MatchString(endpointID) {
+	if endpointID != "" && !storage.ValidEnrollmentEndpointID(endpointID) {
 		return errors.New("endpoint id is invalid")
 	}
 	return nil
@@ -144,6 +141,8 @@ func (s *Server) handleEnrollmentProfiles(w http.ResponseWriter, r *http.Request
 }
 
 type enrollmentBundle struct {
+	RoleTag          string `json:"role_tag"`
+	LocationID       string `json:"location_id"`
 	EndpointID       string `json:"endpoint_id"`
 	AgentHubURL      string `json:"agent_hub_url"`
 	DeviceCredential string `json:"device_credential"`
@@ -188,18 +187,16 @@ func (s *Server) handleEnrollmentRedeem(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusServiceUnavailable, "hub PKI is unavailable")
 		return
 	}
-	profile, err := s.store.RedeemEnrollmentProfile(req.Code, req.Platform)
+	profile, err := s.store.CheckEnrollmentProfile(req.Code, req.Platform)
 	if err != nil {
-		s.throttle.fail(addr)
-		writeJSONError(w, http.StatusUnauthorized, err.Error())
+		s.enrollmentError(w, addr, err)
 		return
 	}
-	s.throttle.succeed(addr)
 	endpointID := strings.TrimSpace(profile.EndpointID)
 	if endpointID == "" {
 		endpointID = enrollmentEndpointIDFor(req.Platform, req.EndpointID, req.Hostname)
 	}
-	if !enrollmentEndpointID.MatchString(endpointID) {
+	if !storage.ValidEnrollmentEndpointID(endpointID) {
 		writeJSONError(w, http.StatusBadRequest, "endpoint id is invalid")
 		return
 	}
@@ -211,45 +208,45 @@ func (s *Server) handleEnrollmentRedeem(w http.ResponseWriter, r *http.Request) 
 	if osName == "" {
 		osName = map[string]string{"linux": "Linux", "windows": "Windows"}[req.Platform]
 	}
-	tenant, err := s.store.GetTenant(profile.TenantID)
-	if err != nil || tenant == nil {
-		writeJSONError(w, http.StatusBadRequest, "enrollment profile names an unknown tenant")
-		return
-	}
-	now := time.Now().UTC()
-	if err := s.store.UpsertEndpoint(storage.Endpoint{
-		ID: endpointID, TenantID: tenant.ID, LocationID: profile.LocationID,
-		Hostname: hostname, OS: osName, IP: strings.TrimSpace(req.IP), MAC: strings.TrimSpace(req.MAC),
-		RoleTag: profile.Role, DriverVersion: "enrolling", Status: "offline", CreatedAt: now, LastSeenAt: now,
-	}); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "endpoint could not be registered")
-		return
-	}
-	if err := s.store.DefaultPresenceAtEnrolment(endpointID, profile.Role); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "endpoint could not be registered")
-		return
-	}
 	cert, err := s.pki.IssueClientCert(endpointID, req.IP)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "endpoint certificate could not be issued")
 		return
 	}
-	credential, _, err := s.store.IssueDeviceCredential(endpointID)
+	assignment, credential, err := s.store.EnrollDevice(req.Code, req.Platform, storage.Endpoint{
+		ID: endpointID, Hostname: hostname, OS: osName, IP: strings.TrimSpace(req.IP), MAC: strings.TrimSpace(req.MAC),
+	})
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "device credential could not be issued")
+		s.enrollmentError(w, addr, err)
 		return
 	}
-	_ = s.store.SetEndpointCertCN(endpointID, endpointID)
+	s.throttle.succeed(addr)
 	hubURL := s.agentHubURL
 	if hubURL == "" {
 		hubURL = s.downloadBase(r)
 	}
-	bundle := enrollmentBundle{EndpointID: endpointID, AgentHubURL: hubURL, DeviceCredential: credential,
+	bundle := enrollmentBundle{EndpointID: endpointID, RoleTag: assignment.Role, LocationID: assignment.LocationID,
+		AgentHubURL: hubURL, DeviceCredential: credential,
 		CertPEM: cert.CertPEM, KeyPEM: cert.KeyPEM, CAPEM: cert.CAPEM, PFXBase64: cert.PFXBase64}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	s.auditAs(r, "enrollment:"+endpointID, "ENROLLMENT_REDEEMED", endpointID, fmt.Sprintf("Redeemed a %s enrollment profile from %s", req.Platform, addr))
 	writeJSON(w, http.StatusOK, bundle)
+}
+
+func (s *Server) enrollmentError(w http.ResponseWriter, addr string, err error) {
+	var codeErr storage.EnrollmentCodeError
+	switch {
+	case errors.As(err, &codeErr):
+		s.throttle.fail(addr)
+		writeJSONError(w, http.StatusUnauthorized, codeErr.Error())
+	case errors.Is(err, storage.ErrEnrollmentConflict):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	case errors.Is(err, storage.ErrEnrollmentAssignment):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, "endpoint could not be registered")
+	}
 }
 
 func enrollmentEndpointIDFor(platform, requested, hostname string) string {

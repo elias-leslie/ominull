@@ -39,12 +39,23 @@ func (s *Store) IssueDeviceCredential(endpointID string) (string, DeviceCredenti
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.issueDeviceCredentialLocked(endpointID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", DeviceCredential{}, err
+	}
+	defer tx.Rollback()
+	credential, record, err := issueDeviceCredential(tx, endpointID)
+	if err != nil {
+		return "", DeviceCredential{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", DeviceCredential{}, err
+	}
+	return credential, record, nil
 }
 
-// issueDeviceCredentialLocked is the rotation primitive. The caller holds the
-// store write lock.
-func (s *Store) issueDeviceCredentialLocked(endpointID string) (string, DeviceCredential, error) {
+// Enrollment rotates the credential in the same transaction as the endpoint.
+func issueDeviceCredential(tx *sql.Tx, endpointID string) (string, DeviceCredential, error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		return "", DeviceCredential{}, fmt.Errorf("generating device credential: %w", err)
@@ -57,34 +68,23 @@ func (s *Store) issueDeviceCredentialLocked(endpointID string) (string, DeviceCr
 	id := hex.EncodeToString(idRaw[:])
 	now := time.Now().UTC()
 
-	tx, err := s.db.Begin()
-	if err != nil {
-		return "", DeviceCredential{}, err
-	}
-	rollback := func(err error) (string, DeviceCredential, error) {
-		_ = tx.Rollback()
-		return "", DeviceCredential{}, err
-	}
 	if _, err := tx.Exec(`UPDATE device_credentials SET revoked_at = ?
 		WHERE endpoint_id = ? AND revoked_at IS NULL`, now, endpointID); err != nil {
-		return rollback(err)
+		return "", DeviceCredential{}, err
 	}
 	result, err := tx.Exec(`INSERT INTO device_credentials
 		(id, endpoint_id, tenant_id, credential_hash, created_at)
 		SELECT ?, id, tenant_id, ?, ? FROM endpoints WHERE id = ?`,
 		id, hashEnrollmentToken(credential), now, endpointID)
 	if err != nil {
-		return rollback(err)
+		return "", DeviceCredential{}, err
 	}
 	inserted, err := result.RowsAffected()
 	if err != nil {
-		return rollback(err)
+		return "", DeviceCredential{}, err
 	}
 	if inserted != 1 {
-		return rollback(fmt.Errorf("endpoint %q does not exist", endpointID))
-	}
-	if err := tx.Commit(); err != nil {
-		return "", DeviceCredential{}, err
+		return "", DeviceCredential{}, fmt.Errorf("endpoint %q does not exist", endpointID)
 	}
 	return credential, DeviceCredential{ID: id, EndpointID: endpointID, CreatedAt: now}, nil
 }

@@ -1,13 +1,18 @@
 package storage
 
 import (
+	"cmp"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
+	"regexp"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 type EnrollmentProfile struct {
@@ -41,6 +46,43 @@ func (p EnrollmentProfile) state(now time.Time) string {
 	return "open"
 }
 
+var ErrEnrollmentConflict = errors.New("endpoint id already in use. Choose a different id or use a one-use invitation pinned to this client's endpoint")
+var ErrEnrollmentAssignment = errors.New("enrollment client, location or role is no longer valid")
+
+// EnrollmentCodeError is safe to show the installer, including when another
+// redemption spends the last use while the certificate is being prepared.
+type EnrollmentCodeError string
+
+func (e EnrollmentCodeError) Error() string { return string(e) }
+
+var enrollmentEndpointID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
+
+func ValidEnrollmentEndpointID(id string) bool { return enrollmentEndpointID.MatchString(id) }
+
+// Both native agents read single lines into 64-byte buffers. The Linux
+// installer extracts JSON strings literally, so escaped values cannot round-trip.
+func validateEnrollmentConfig(role, location string) error {
+	for _, value := range []string{role, location} {
+		if len(value) > 63 || !utf8.ValidString(value) || strings.IndexFunc(value, unicode.IsControl) >= 0 ||
+			strings.ContainsAny(value, "\"\\<>&\u2028\u2029") {
+			return errors.New("role and location must be single-line configuration values of at most 63 bytes without JSON escapes")
+		}
+	}
+	return nil
+}
+
+func (p EnrollmentProfile) validateAssignment() error {
+	if p.EndpointID != "" {
+		if p.Kind != "invitation" || p.MaxUses != 1 {
+			return errors.New("a reusable enrollment profile cannot pin every install to one endpoint id")
+		}
+		if !enrollmentEndpointID.MatchString(p.EndpointID) {
+			return errors.New("endpoint id is invalid")
+		}
+	}
+	return validateEnrollmentConfig(p.Role, p.LocationID)
+}
+
 func (s *Store) CreateEnrollmentProfile(p EnrollmentProfile, ttl time.Duration) (EnrollmentProfile, string, error) {
 	if p.Kind == "" {
 		p.Kind = "invitation"
@@ -53,6 +95,7 @@ func (s *Store) CreateEnrollmentProfile(p EnrollmentProfile, ttl time.Duration) 
 	if p.Platform != "linux" && p.Platform != "windows" && p.Platform != "" {
 		return EnrollmentProfile{}, "", errors.New("enrollment profile platform must be linux, windows, or empty")
 	}
+	p.TenantID = strings.TrimSpace(p.TenantID)
 	if p.TenantID == "" {
 		p.TenantID = "default"
 	}
@@ -65,9 +108,11 @@ func (s *Store) CreateEnrollmentProfile(p EnrollmentProfile, ttl time.Duration) 
 		// revoked, so an invitation can never be widened by a caller.
 		p.MaxUses = 1
 	}
-	if p.Kind != "invitation" && strings.TrimSpace(p.EndpointID) != "" {
-		return EnrollmentProfile{}, "", errors.New("a reusable enrollment profile cannot pin every install to one endpoint id")
+	if err := p.validateAssignment(); err != nil {
+		return EnrollmentProfile{}, "", err
 	}
+	p.Role = strings.TrimSpace(p.Role)
+	p.LocationID = strings.TrimSpace(p.LocationID)
 	if ttl <= 0 && p.Kind != "deployment" {
 		ttl = EnrollmentProfileTTL
 	}
@@ -101,12 +146,22 @@ func (s *Store) CreateEnrollmentProfile(p EnrollmentProfile, ttl time.Duration) 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if p.EndpointID != "" {
+		var owner string
+		err := s.db.QueryRow("SELECT tenant_id FROM endpoints WHERE id = ?", p.EndpointID).Scan(&owner)
+		if err != nil && err != sql.ErrNoRows {
+			return EnrollmentProfile{}, "", err
+		}
+		if err == nil && owner != p.TenantID {
+			return EnrollmentProfile{}, "", ErrEnrollmentConflict
+		}
+	}
 	_, err := s.db.Exec(`INSERT INTO enrollment_profiles
 		(id, kind, platform, tenant_id, location_id, role, endpoint_id, code_hash,
 		 created_by, created_at, expires_at, max_uses, used)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
-		p.ID, p.Kind, p.Platform, p.TenantID, strings.TrimSpace(p.LocationID),
-		strings.TrimSpace(p.Role), strings.TrimSpace(p.EndpointID), hashEnrollmentToken(code),
+		p.ID, p.Kind, p.Platform, p.TenantID, p.LocationID,
+		p.Role, p.EndpointID, hashEnrollmentToken(code),
 		strings.TrimSpace(p.CreatedBy), p.CreatedAt, p.ExpiresAt, p.MaxUses)
 	if err != nil {
 		return EnrollmentProfile{}, "", err
@@ -114,69 +169,156 @@ func (s *Store) CreateEnrollmentProfile(p EnrollmentProfile, ttl time.Duration) 
 	return p, code, nil
 }
 
-// RedeemEnrollmentProfile atomically spends one use and returns the profile.
-// The code is accepted only in a request body by the HTTP layer; it never
-// belongs in a URL, command line, service definition, or package metadata.
-func (s *Store) RedeemEnrollmentProfile(code, platform string) (EnrollmentProfile, error) {
-	code = strings.TrimSpace(code)
+// CheckEnrollmentProfile lets the server prepare a certificate outside the
+// write lock. Only the subsequent transaction authorizes its delivery.
+func (s *Store) CheckEnrollmentProfile(code, platform string) (EnrollmentProfile, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if strings.TrimSpace(code) == "" {
+		return EnrollmentProfile{}, EnrollmentCodeError("enrollment code is required")
+	}
+	return checkEnrollmentProfile(s.db.QueryRow(`SELECT id, kind, platform, tenant_id, location_id, role,
+		endpoint_id, created_by, created_at, expires_at, max_uses, used, revoked_at
+		FROM enrollment_profiles WHERE code_hash = ?`, hashEnrollmentToken(strings.TrimSpace(code))), platform)
+}
+
+func checkEnrollmentProfile(row *sql.Row, platform string) (EnrollmentProfile, error) {
+	var p EnrollmentProfile
+	err := row.Scan(&p.ID, &p.Kind, &p.Platform, &p.TenantID, &p.LocationID, &p.Role,
+		&p.EndpointID, &p.CreatedBy, &p.CreatedAt, &p.ExpiresAt, &p.MaxUses, &p.Used, &p.RevokedAt)
+	if err == sql.ErrNoRows {
+		return EnrollmentProfile{}, EnrollmentCodeError("enrollment code is invalid")
+	}
+	if err != nil {
+		return EnrollmentProfile{}, err
+	}
+	switch p.state(time.Now().UTC()) {
+	case "expired":
+		return EnrollmentProfile{}, EnrollmentCodeError("enrollment code has expired")
+	case "spent":
+		return EnrollmentProfile{}, EnrollmentCodeError("enrollment code has already been used")
+	case "revoked":
+		return EnrollmentProfile{}, EnrollmentCodeError("enrollment code has been revoked")
+	}
 	platform = strings.ToLower(strings.TrimSpace(platform))
+	if p.Platform != "" && p.Platform != platform {
+		return EnrollmentProfile{}, EnrollmentCodeError(fmt.Sprintf("enrollment code is not valid for platform %q", platform))
+	}
+	if err := p.validateAssignment(); err != nil {
+		return EnrollmentProfile{}, ErrEnrollmentAssignment
+	}
+	return p, nil
+}
+
+// RedeemEnrollmentProfile spends one use without provisioning a device.
+func (s *Store) RedeemEnrollmentProfile(code, platform string) (EnrollmentProfile, error) {
+	p, _, err := s.redeemEnrollment(code, platform, nil)
+	return p, err
+}
+
+// EnrollDevice returns the effective assignment and the new credential together.
+// Only the stored profile can authorize replacing an existing endpoint.
+func (s *Store) EnrollDevice(code, platform string, ep Endpoint) (EnrollmentProfile, string, error) {
+	return s.redeemEnrollment(code, platform, &ep)
+}
+
+func (s *Store) redeemEnrollment(code, platform string, ep *Endpoint) (EnrollmentProfile, string, error) {
+	code = strings.TrimSpace(code)
 	if code == "" {
-		return EnrollmentProfile{}, errors.New("enrollment code is required")
+		return EnrollmentProfile{}, "", EnrollmentCodeError("enrollment code is required")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now().UTC()
-	wherePlatform := "(platform = '' OR platform = ?)"
-	res, err := s.db.Exec(`UPDATE enrollment_profiles SET used = used + 1
-		WHERE code_hash = ? AND revoked_at IS NULL AND expires_at > ?
-		AND (max_uses = 0 OR used < max_uses) AND `+wherePlatform,
-		hashEnrollmentToken(code), now, platform)
+	tx, err := s.db.Begin()
 	if err != nil {
-		return EnrollmentProfile{}, err
+		return EnrollmentProfile{}, "", err
 	}
-	n, err := res.RowsAffected()
+	defer tx.Rollback()
+	// Take SQLite's writer lock before checking ownership. Validate the state
+	// immediately before this use, rolling the increment back on any failure.
+	p, err := checkEnrollmentProfile(tx.QueryRow(`UPDATE enrollment_profiles SET used = used + 1
+		WHERE code_hash = ? RETURNING id, kind, platform, tenant_id, location_id, role,
+		endpoint_id, created_by, created_at, expires_at, max_uses, used - 1, revoked_at`, hashEnrollmentToken(code)), platform)
 	if err != nil {
-		return EnrollmentProfile{}, err
+		return EnrollmentProfile{}, "", err
 	}
-	if n == 0 {
-		var p EnrollmentProfile
-		var revoked sql.NullTime
-		var used int
-		err := s.db.QueryRow(`SELECT id, kind, platform, tenant_id, location_id, role,
-			endpoint_id, created_by, created_at, expires_at, max_uses, used, revoked_at
-			FROM enrollment_profiles WHERE code_hash = ?`, hashEnrollmentToken(code)).Scan(
-			&p.ID, &p.Kind, &p.Platform, &p.TenantID, &p.LocationID, &p.Role,
-			&p.EndpointID, &p.CreatedBy, &p.CreatedAt, &p.ExpiresAt, &p.MaxUses, &used, &revoked)
-		if err == sql.ErrNoRows {
-			return EnrollmentProfile{}, errors.New("enrollment code is invalid")
+	p.Used++
+	var credential string
+	if ep != nil {
+		if err := registerEnrollment(tx, p, ep); err != nil {
+			return EnrollmentProfile{}, "", err
 		}
+		credential, _, err = issueDeviceCredential(tx, ep.ID)
 		if err != nil {
-			return EnrollmentProfile{}, err
+			return EnrollmentProfile{}, "", err
 		}
-		p.Used = used
-		if revoked.Valid {
-			p.RevokedAt = &revoked.Time
-		}
-		switch p.state(now) {
-		case "expired":
-			return EnrollmentProfile{}, errors.New("enrollment code has expired")
-		case "spent":
-			return EnrollmentProfile{}, errors.New("enrollment code has already been used")
-		case "revoked":
-			return EnrollmentProfile{}, errors.New("enrollment code has been revoked")
-		default:
-			return EnrollmentProfile{}, fmt.Errorf("enrollment code is not valid for platform %q", platform)
+		p.Role, p.LocationID = ep.RoleTag, ep.LocationID
+	}
+	if err := tx.Commit(); err != nil {
+		return EnrollmentProfile{}, "", err
+	}
+	if ep != nil {
+		// A failed asset projection must not strand an already rotated credential.
+		if err := s.upsertAssetFromEndpointLocked(*ep); err != nil {
+			log.Printf("projecting enrollment for %s onto the asset graph: %v", ep.ID, err)
 		}
 	}
-	var p EnrollmentProfile
-	if err := s.db.QueryRow(`SELECT id, kind, platform, tenant_id, location_id, role,
-		endpoint_id, created_by, created_at, expires_at, max_uses, used
-		FROM enrollment_profiles WHERE code_hash = ?`, hashEnrollmentToken(code)).Scan(
-		&p.ID, &p.Kind, &p.Platform, &p.TenantID, &p.LocationID, &p.Role,
-		&p.EndpointID, &p.CreatedBy, &p.CreatedAt, &p.ExpiresAt, &p.MaxUses, &p.Used); err != nil {
-		return EnrollmentProfile{}, err
+	return p, credential, nil
+}
+
+func registerEnrollment(tx *sql.Tx, p EnrollmentProfile, ep *Endpoint) error {
+	if !enrollmentEndpointID.MatchString(ep.ID) || (p.EndpointID != "" && ep.ID != p.EndpointID) {
+		return ErrEnrollmentAssignment
 	}
-	return p, nil
+	// GetEndpoint also accepts a hostname. Only an exact ID can authorize a
+	// rotation, and the pin must come from the stored one-use invitation.
+	var owner, role, location string
+	err := tx.QueryRow(`SELECT tenant_id, role_tag, location_id FROM endpoints WHERE id = ?`, ep.ID).
+		Scan(&owner, &role, &location)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if err == nil && (p.EndpointID != ep.ID || owner != p.TenantID) {
+		return ErrEnrollmentConflict
+	}
+	ep.TenantID = p.TenantID
+	ep.RoleTag = cmp.Or(p.Role, role, "workstation")
+	ep.LocationID = cmp.Or(p.LocationID, location)
+	err = tx.QueryRow(`SELECT l.id, l.name FROM locations l JOIN tenants t ON t.id = l.tenant_id
+		WHERE t.id = ? AND (? = '' OR l.id = ?) ORDER BY l.created_at, l.id LIMIT 1`,
+		ep.TenantID, ep.LocationID, ep.LocationID).Scan(&ep.LocationID, &ep.LocationName)
+	if err == sql.ErrNoRows {
+		return ErrEnrollmentAssignment
+	}
+	if err != nil {
+		return err
+	}
+	if validateEnrollmentConfig(ep.RoleTag, ep.LocationID) != nil {
+		return ErrEnrollmentAssignment
+	}
+	ep.Presence = PresenceIntermittent
+	if strings.EqualFold(ep.RoleTag, "server") {
+		ep.Presence = PresenceAlwaysOn
+	}
+	ep.IP = canonicalAddress(ep.IP)
+	ep.DriverVersion, ep.Status = "enrolling", "offline"
+	ep.CreatedAt, ep.LastSeenAt = time.Now().UTC(), time.Time{}
+	// Registration is not a heartbeat. Preserve existing observations and
+	// operator settings, but don't present the new certificate as verified.
+	_, err = tx.Exec(`INSERT INTO endpoints
+		(id, tenant_id, location_id, location_name, hostname, os, ip, mac, role_tag,
+		 driver_version, status, presence, created_at, last_seen_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			location_id=excluded.location_id, location_name=excluded.location_name,
+			hostname=excluded.hostname, os=excluded.os, role_tag=excluded.role_tag,
+			ip=COALESCE(NULLIF(excluded.ip, ''), endpoints.ip),
+			mac=COALESCE(NULLIF(excluded.mac, ''), endpoints.mac),
+			driver_version=excluded.driver_version, status=excluded.status,
+			last_seen_at=excluded.last_seen_at, cert_cn=''`,
+		ep.ID, ep.TenantID, ep.LocationID, ep.LocationName, ep.Hostname, ep.OS, ep.IP, ep.MAC,
+		ep.RoleTag, ep.DriverVersion, ep.Status, ep.Presence, ep.CreatedAt, ep.LastSeenAt)
+	return err
 }
 
 func (s *Store) RevokeEnrollmentProfile(id string) error {
