@@ -81,7 +81,7 @@ func Rotate(path string) (string, error) {
 	return token, nil
 }
 
-// Consume validates and removes one token while holding an advisory file lock.
+// Consume validates and clears one token while holding an advisory file lock.
 // The lock covers multiple ominull-hub workers or a control utility racing the
 // first request; the in-process server also serializes setup sessions.
 func Consume(path, presented string) (bool, error) {
@@ -157,6 +157,19 @@ func writeAtomic(path, contents string) error {
 	}()
 	if err := tmp.Chmod(0600); err != nil {
 		return err
+	}
+	// sudo ominullctl rotates the token for the unprivileged service that
+	// owns this private state directory and must read and clear the file.
+	if os.Geteuid() == 0 {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if owner, ok := info.Sys().(*syscall.Stat_t); ok && info.Mode().Perm()&0077 == 0 {
+			if err := tmp.Chown(int(owner.Uid), int(owner.Gid)); err != nil {
+				return err
+			}
+		}
 	}
 	if _, err := tmp.WriteString(contents); err != nil {
 		return err

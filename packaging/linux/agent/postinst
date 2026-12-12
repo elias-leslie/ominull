@@ -7,7 +7,10 @@ set -eu
 [ -e /etc/ominull ] && [ ! -d /etc/ominull ] && { echo "ominull-agent: /etc/ominull is not a directory" >&2; exit 1; }
 [ -e /var/lib/ominull ] && [ ! -d /var/lib/ominull ] && { echo "ominull-agent: /var/lib/ominull is not a directory" >&2; exit 1; }
 [ -e /var/lib/ominull/updates ] && [ ! -d /var/lib/ominull/updates ] && { echo "ominull-agent: update path is not a directory" >&2; exit 1; }
-install -d -o root -g root -m 0755 /etc/ominull /var/lib/ominull
+# A co-installed hub owns the state directory and restricts its config group.
+for dir in /etc/ominull /var/lib/ominull; do
+    [ -d "$dir" ] || install -d -o root -g root -m 0755 "$dir"
+done
 install -d -o root -g root -m 0700 /var/lib/ominull/updates
 [ -L /etc/ominull/agent.conf ] && { echo "ominull-agent: refusing symlinked agent.conf" >&2; exit 1; }
 [ -e /etc/ominull/agent.conf ] && [ ! -f /etc/ominull/agent.conf ] && { echo "ominull-agent: agent.conf is not a regular file" >&2; exit 1; }
@@ -20,6 +23,6 @@ if [ -d /run/systemd/system ]; then
 	# config. The bootstrap only starts this package-owned unit after that.
 	systemctl enable ominull-agent.service
     if [ -s /etc/ominull/agent.conf ]; then
-        systemctl try-restart ominull-agent.service || systemctl start ominull-agent.service
+        systemctl --no-ask-password restart ominull-agent.service
     fi
 fi

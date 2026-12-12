@@ -8,6 +8,14 @@ import (
 )
 
 func TestConfigurationRejectsPaidOrUnsafeShapes(t *testing.T) {
+	for _, url := range []string{"https://hub.invalid/path", "https://hub.invalid?x=y", "https://hub.invalid/#x", "ftp://hub.invalid", "https://:9443"} {
+		if err := (Config{ConsoleURL: url}).Validate(); err == nil {
+			t.Errorf("accepted non-origin %q", url)
+		}
+	}
+	if err := (Config{NetworkMode: "cloudflare", Cloudflare: true, ConsoleURL: "https://HUB.invalid", AgentURL: "https://hub.invalid:9443"}).Validate(); err == nil {
+		t.Error("accepted a shared Cloudflare agent and console hostname")
+	}
 	bad := Config{NetworkMode: "cloudflare", Cloudflare: true, ConsoleURL: "http://console.invalid", AgentURL: "https://agent.invalid", TLSMode: "self-issued"}
 	if err := bad.Validate(); err == nil {
 		t.Fatal("cloudflare configuration accepted an HTTP console URL")

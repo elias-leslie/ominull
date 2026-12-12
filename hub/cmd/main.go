@@ -127,14 +127,38 @@ func main() {
 	// enough to tell one key from another across a rotation, which is the only
 	// thing an operator reads it for.
 	log.Printf("[+] Admin API key active: %s (fingerprint, not the key)", server.KeyFingerprint(resolvedAdminKey))
-	if err := setup.Ensure(*setupTokenFile); err != nil {
-		log.Fatalf("[-] setup token: %v", err)
+	raw, err := store.GetSetting("setup.configuration")
+	if err != nil {
+		log.Fatalf("[-] reading setup: %v", err)
 	}
-	if setupState, err := store.GetSetting("setup.complete"); err == nil && strings.TrimSpace(setupState) == "" {
-		if endpoints, endpointErr := store.ListEndpoints(""); endpointErr == nil && len(endpoints) > 0 {
-			// Existing production data is already configured. Upgrades must not
-			// reopen first-run setup or replace its identity model in place.
-			_ = store.SetSetting("setup.complete", "true")
+	var saved configuration.Config
+	if dir := os.Getenv("OMINULL_SETUP_DIR"); dir != "" {
+		if raw != "" && json.Unmarshal([]byte(raw), &saved) != nil {
+			log.Fatal("[-] invalid saved setup configuration")
+		}
+		if saved.ApplyOnStartup {
+			if err := applyWizardSettings(flag.CommandLine, saved); err != nil {
+				log.Fatalf("[-] applying setup: %v", err)
+			}
+		}
+		configPath = filepath.Join(dir, "setup")
+	}
+	setupState, err := store.GetSetting("setup.complete")
+	if err != nil {
+		log.Fatalf("[-] setup status: %v", err)
+	}
+	// Only legacy deployments predate explicit proof of the first agent.
+	if setupState == "" && !saved.ApplyOnStartup {
+		if endpoints, err := store.ListEndpoints(""); err == nil && len(endpoints) > 0 {
+			setupState = "true"
+			if err := store.SetSetting("setup.complete", setupState); err != nil {
+				log.Fatalf("[-] migrating setup status: %v", err)
+			}
+		}
+	}
+	if setupState != "true" {
+		if err := setup.Ensure(*setupTokenFile); err != nil {
+			log.Fatalf("[-] setup token: %v", err)
 		}
 	}
 	// Older package installs kept their non-secret setup in hub.env flags. On
@@ -142,7 +166,7 @@ func main() {
 	// the wizard's durable configuration so recovery shows the real deployment
 	// instead of an empty form. Never replace a configuration the wizard has
 	// already saved, and never copy a credential into the database.
-	if raw, configErr := store.GetSetting("setup.configuration"); configErr == nil && strings.TrimSpace(raw) == "" {
+	if strings.TrimSpace(raw) == "" {
 		mode := envOr("OMINULL_NETWORK_MODE", "lan")
 		agentURL := strings.TrimRight(strings.TrimSpace(*agentHubURL), "/")
 		consoleURL := strings.TrimRight(strings.TrimSpace(*hubURL), "/")
@@ -337,6 +361,35 @@ func retentionPolicy(eventDays, commDays, alertDays, auditDays int) storage.Rete
 	p.AnomalyAlerts = time.Duration(alertDays) * 24 * time.Hour
 	p.AuditLogs = time.Duration(auditDays) * 24 * time.Hour
 	return p
+}
+
+// The service can save network settings, never its executable, admin key,
+// storage, or environment. Explicit command-line flags still take precedence.
+func applyWizardSettings(fs *flag.FlagSet, cfg configuration.Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	values := map[string]string{
+		"hub-url": cfg.ConsoleURL, "agent-hub-url": cfg.AgentURL,
+		"tls-cert": cfg.TLSCertFile, "tls-key": cfg.TLSKeyFile,
+		"tls-hosts": strings.Join(cfg.TLSHosts, ","), "client-certs": cfg.ClientCerts,
+		"access-team": cfg.AccessTeam, "access-aud": cfg.AccessAudience,
+	}
+	for name, value := range map[string]string{
+		"console-hostname": cfg.ConsoleHostname, "console-tls-listen": cfg.ConsoleTLSListen,
+		"console-tls-cert": cfg.ConsoleTLSCertFile, "console-tls-key": cfg.ConsoleTLSKeyFile,
+	} {
+		if value != "" {
+			values[name] = value
+		}
+	}
+	fs.Visit(func(f *flag.Flag) { delete(values, f.Name) })
+	for name, value := range values {
+		if err := fs.Set(name, value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func findConfigArg(args []string) string {

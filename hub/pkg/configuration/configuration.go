@@ -21,6 +21,7 @@ const CurrentVersion = 1
 
 type Config struct {
 	Version            int      `json:"version"`
+	ApplyOnStartup     bool     `json:"apply_on_startup,omitempty"`
 	NetworkMode        string   `json:"network_mode"` // lan, cloudflare
 	ConsoleHostname    string   `json:"console_hostname"`
 	ConsoleURL         string   `json:"console_url"`
@@ -73,6 +74,9 @@ func (c Config) Validate() error {
 			problems = append(problems, name+" must be an absolute URL without userinfo")
 			continue
 		}
+		if (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
+			problems = append(problems, name+" must be an HTTP or HTTPS origin without a path, query or fragment")
+		}
 		if name == "agent_url" && u.Scheme != "https" {
 			problems = append(problems, name+" must use https; agent credentials are never sent over HTTP")
 		}
@@ -90,7 +94,9 @@ func (c Config) Validate() error {
 		}
 	}
 	if mode == "cloudflare" {
-		if strings.TrimSpace(c.ConsoleURL) == "" || strings.TrimSpace(c.AgentURL) == "" {
+		console, _ := url.Parse(c.ConsoleURL)
+		agent, _ := url.Parse(c.AgentURL)
+		if console == nil || agent == nil || console.Hostname() == "" || agent.Hostname() == "" || strings.EqualFold(console.Hostname(), agent.Hostname()) {
 			problems = append(problems, "cloudflare mode needs separate console and agent HTTPS URLs")
 		}
 		if !c.Cloudflare {

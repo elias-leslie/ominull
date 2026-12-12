@@ -1,11 +1,39 @@
 package main
 
 import (
+	"flag"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"ominull/hub/pkg/configuration"
 )
+
+func TestPackagedWizardSettingsLeaveServicePathsAndExplicitFlagsAlone(t *testing.T) {
+	fs := flag.NewFlagSet("hub", flag.ContinueOnError)
+	for _, name := range []string{"hub-url", "agent-hub-url", "tls-cert", "tls-key", "tls-hosts", "client-certs",
+		"access-team", "access-aud", "console-hostname", "console-tls-listen", "binary-dir", "admin-key-file"} {
+		fs.String(name, "package", "")
+	}
+	if err := fs.Parse([]string{"--client-certs=required"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := configuration.Config{ConsoleURL: "https://console.test", AgentURL: "https://agent.test",
+		TLSHosts: []string{"agent.test", "console.test"}, ClientCerts: "optional"}.Normalized()
+	if err := applyWizardSettings(fs, cfg); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{
+		"binary-dir": "package", "admin-key-file": "package", "console-tls-listen": "package",
+		"client-certs": "required", "console-hostname": "console.test", "agent-hub-url": cfg.AgentURL,
+		"tls-hosts": "agent.test,console.test",
+	} {
+		if got := fs.Lookup(name).Value.String(); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
+	}
+}
 
 // A key file is the alternative to putting the admin credential in the command
 // line, where every local account can read it. It is only an improvement if the

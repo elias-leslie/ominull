@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=simple
 User=ominull
 Group=ominull
+Environment=OMINULL_SETUP_DIR=/var/lib/ominull
 EnvironmentFile=-/etc/ominull/hub.env
 ExecStart=/opt/ominull/bin/ominull-hub --config /etc/ominull/hub.env
 Restart=always
