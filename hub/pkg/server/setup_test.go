@@ -348,3 +348,25 @@ func TestSetupNativeTelemetryProof(t *testing.T) {
 		})
 	}
 }
+
+func TestPackagedOIDCSecretFollowsClient(t *testing.T) {
+	srv, store := setupTestServer(t)
+	defer store.Close()
+	path := filepath.Join(t.TempDir(), "hub.env")
+	srv.SetSetupPaths("", path, "", "", srv.binaryDir)
+	const setup = `{"configuration":{"network_mode":"lan","console_url":"https://hub.lan:8443","agent_url":"https://device.lan:9443","oidc_issuer":"https://login.example.invalid","oidc_client_id":"first","oidc_redirect_url":"https://hub.lan:8443/oidc/callback"},"local_admin_email":"admin@example.invalid"}`
+	t.Setenv("OMINULL_SETUP_DIR", "")
+	applySetupFixture(t, srv, setup, http.StatusOK)
+	if err := os.WriteFile(oidcSecretPath(path, false), []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OMINULL_SETUP_DIR", t.TempDir())
+	applySetupFixture(t, srv, setup, http.StatusOK)
+	if got, err := readOIDCSecret(oidcSecretPath(path, true)); err != nil || got != "fixture" {
+		t.Fatal("upgrade lost the configured client's secret")
+	}
+	applySetupFixture(t, srv, strings.Replace(setup, "first", "other", 1), http.StatusOK)
+	if got, err := readOIDCSecret(oidcSecretPath(path, true)); err != nil || got != "" {
+		t.Fatal("new client inherited the old client's secret")
+	}
+}

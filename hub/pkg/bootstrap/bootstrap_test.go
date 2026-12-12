@@ -34,6 +34,9 @@ func TestGeneratedPowerShellSelectsPinnedOrSystemTrust(t *testing.T) {
 			t.Fatalf("generated PowerShell script lacks %q", marker)
 		}
 	}
+	if strings.Contains(script, "bundle.json") || !strings.Contains(script, "$response | ConvertFrom-Json") {
+		t.Fatal("keep the redemption response in memory")
+	}
 	if strings.Contains(script, "__USE_SYSTEM_CA__") {
 		t.Fatal("generated PowerShell script contains an unresolved template marker")
 	}

@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -296,14 +295,23 @@ func (s *Server) handleSetupApply(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if strings.TrimSpace(req.OIDCClientSecret) != "" {
-			secretPath := filepath.Join(filepath.Dir(configPath), "oidc-client.secret")
-			if err := configuration.WriteEnvironmentAtomic(secretPath, req.OIDCClientSecret+"\n"); err != nil {
+		secretPath := oidcSecretPath(configPath, req.Configuration.ApplyOnStartup)
+		oldPath := oidcSecretPath(configPath, previousConfiguration.ApplyOnStartup)
+		sameClient := req.Configuration.OIDCIssuer != "" && previousConfiguration.OIDCIssuer == req.Configuration.OIDCIssuer && previousConfiguration.OIDCClientID == req.Configuration.OIDCClientID
+		secret := strings.TrimSpace(req.OIDCClientSecret)
+		if secret == "" && sameClient && oldPath != secretPath {
+			var err error
+			if secret, err = readOIDCSecret(oldPath); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		}
+		if secret != "" {
+			if err := configuration.WriteEnvironmentAtomic(secretPath, secret+"\n"); err != nil {
 				writeJSONError(w, http.StatusInternalServerError, "OIDC secret could not be stored")
 				return
 			}
-		} else if req.Configuration.OIDCIssuer == "" {
-			secretPath := filepath.Join(filepath.Dir(configPath), "oidc-client.secret")
+		} else if !sameClient || oldPath != secretPath {
 			if err := removeOIDCSecret(secretPath); err != nil {
 				writeJSONError(w, http.StatusInternalServerError, "OIDC secret could not be removed safely")
 				return

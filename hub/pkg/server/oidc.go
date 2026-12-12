@@ -182,28 +182,13 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
 		return
 	}
-	secret := ""
 	s.setupMu.Lock()
 	configPath := s.setupConfigPath
 	s.setupMu.Unlock()
-	if configPath != "" {
-		secretPath := filepath.Join(filepath.Dir(configPath), "oidc-client.secret")
-		info, statErr := os.Lstat(secretPath)
-		if statErr == nil {
-			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
-				writeJSONError(w, http.StatusServiceUnavailable, "OIDC client secret file is not a protected regular file")
-				return
-			}
-			raw, readErr := os.ReadFile(secretPath)
-			if readErr != nil {
-				writeJSONError(w, http.StatusServiceUnavailable, "OIDC client secret could not be read")
-				return
-			}
-			secret = strings.TrimSpace(string(raw))
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			writeJSONError(w, http.StatusServiceUnavailable, "OIDC client secret path could not be checked")
-			return
-		}
+	secret, err := readOIDCSecret(oidcSecretPath(configPath, s.setupConfiguration().ApplyOnStartup))
+	if err != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, err.Error())
+		return
 	}
 	oauthConfig := oauth2.Config{ClientID: provider.ClientID, ClientSecret: secret, Endpoint: provider.Provider.Endpoint(), RedirectURL: provider.Redirect, Scopes: []string{oidc.ScopeOpenID, "profile", "email"}}
 	token, err := oauthConfig.Exchange(ctx, r.URL.Query().Get("code"), oauth2.SetAuthURLParam("code_verifier", stored.Verifier))
@@ -243,4 +228,32 @@ func (s *Server) handleOIDCCallback(w http.ResponseWriter, r *http.Request) {
 	s.setConsoleSession(w, r, accessOperator{Email: identity.Email, Role: identity.Role, Issuer: identity.Issuer, Subject: identity.Subject})
 	s.auditAs(r, identity.Email, "OIDC_SIGNIN", identity.Subject, "Signed in through verified OIDC issuer")
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func oidcSecretPath(configPath string, packaged bool) string {
+	if packaged && os.Getenv("OMINULL_SETUP_DIR") != "" {
+		return filepath.Join(os.Getenv("OMINULL_SETUP_DIR"), "oidc-client.secret")
+	}
+	if configPath == "" {
+		return ""
+	}
+	return filepath.Join(filepath.Dir(configPath), "oidc-client.secret")
+}
+
+func readOIDCSecret(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return "", errors.New("OIDC client secret file is not a protected regular file")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", errors.New("OIDC client secret could not be read")
+	}
+	return strings.TrimSpace(string(raw)), nil
 }

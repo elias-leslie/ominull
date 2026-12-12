@@ -141,7 +141,6 @@ func main() {
 				log.Fatalf("[-] applying setup: %v", err)
 			}
 		}
-		configPath = filepath.Join(dir, "setup")
 	}
 	setupState, err := store.GetSetting("setup.complete")
 	if err != nil {

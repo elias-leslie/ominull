@@ -169,7 +169,7 @@ if [ "${EUID}" -ne 0 ]; then
     echo "[-] Run this installer as root (the one-line form uses sudo)." >&2
     exit 1
 fi
-for tool in curl openssl dpkg sha256sum base64; do
+for tool in curl openssl dpkg sha256sum base64 awk sed hostname; do
     command -v "$tool" >/dev/null || { echo "[-] Missing required tool: $tool" >&2; exit 1; }
 done
 
@@ -303,7 +303,6 @@ try {
     $digest = "$msi.sha256"
     if ($UseSystemCA) {
         $PinHubCA = 0
-        $CurlTLS = @('--ssl-no-revoke')
         Write-Host "[+] Using the operating system's public certificate trust."
     } else {
         [IO.File]::WriteAllBytes($ca, [Convert]::FromBase64String('__CA_BASE64__'))
@@ -328,10 +327,9 @@ __PUBLIC_KEY__'@
     if ($install.ExitCode -ne 0 -and $install.ExitCode -ne 3010) { throw "MSI failed with exit code $($install.ExitCode)" }
 
     $form = "code=$([uri]::EscapeDataString($EnrollmentCode))&platform=windows&hostname=$([uri]::EscapeDataString($env:COMPUTERNAME))"
-    $bundlePath = Join-Path $Temp "bundle.json"
-    $form | curl.exe @CurlTLS -fsS --max-time 30 -H "Content-Type: application/x-www-form-urlencoded" --data-binary '@-' "$HubURL/api/v1/enrollment/redeem" -o $bundlePath
+    $response = $form | curl.exe @CurlTLS -fsS --max-time 30 -H "Content-Type: application/x-www-form-urlencoded" --data-binary '@-' "$HubURL/api/v1/enrollment/redeem"
     if ($LASTEXITCODE -ne 0) { throw "Enrollment failed. Check the invitation and the agent URL." }
-    $bundle = Get-Content -LiteralPath $bundlePath -Raw | ConvertFrom-Json
+    $bundle = $response | ConvertFrom-Json
     if (-not $bundle.device_credential -or -not $bundle.pfx_base64) { throw "hub returned no device identity" }
     $pfx = Join-Path $Temp "client.pfx"
     [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($bundle.pfx_base64))

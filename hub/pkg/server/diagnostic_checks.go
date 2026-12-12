@@ -589,7 +589,7 @@ func (s *Server) checkBootstrap(ctx context.Context) diagnostics.Result {
 	if installURL == "" {
 		return diag("bootstrap", "Public install surface", diagnostics.NotConfigured, "agent URL is not configured", "", "save an HTTPS agent URL in setup")
 	}
-	probe := publicScriptProbe(ctx, installURL+"/bootstrap.sh")
+	probe := s.publicScriptProbe(ctx, installURL+"/bootstrap.sh")
 	if probe.err != nil {
 		return diag("bootstrap", "Public install surface", diagnostics.Warn, "agent bootstrap route could not be checked from the hub", probe.err.Error(), "check the agent route from an endpoint network; split-horizon or NAT hairpin can make this inconclusive")
 	}
@@ -610,7 +610,7 @@ type scriptProbe struct {
 	installer bool
 }
 
-func publicScriptProbe(ctx context.Context, rawURL string) scriptProbe {
+func (s *Server) publicScriptProbe(ctx context.Context, rawURL string) scriptProbe {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
 		return scriptProbe{err: errors.New("console URL is not a valid absolute URL")}
@@ -620,6 +620,10 @@ func publicScriptProbe(ctx context.Context, rawURL string) scriptProbe {
 		return scriptProbe{err: err}
 	}
 	client := &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if !s.agentUsesSystemCA() && s.pki != nil {
+		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: s.pki.ClientCAPool(), MinVersion: tls.VersionTLS12}}
+		defer client.CloseIdleConnections()
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return scriptProbe{err: err}

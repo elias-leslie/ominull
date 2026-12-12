@@ -216,9 +216,20 @@ func TestHubTLSListenerPinsToItsOwnCA(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/pki/ca.crt", srv.handlePKICACert)
+	mux.HandleFunc("/bootstrap.sh", func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, "/api/v1/enrollment/redeem") })
 	go func() { _ = http.Serve(ln, mux) }()
 
 	url := "https://" + ln.Addr().String() + "/api/v1/pki/ca.crt"
+
+	scriptURL := "https://" + ln.Addr().String() + "/bootstrap.sh"
+	if probe := srv.publicScriptProbe(t.Context(), scriptURL); !probe.installer {
+		t.Fatalf("self-issued installer check failed: %v", probe.err)
+	}
+	untrusted := httptest.NewTLSServer(mux)
+	defer untrusted.Close()
+	if probe := srv.publicScriptProbe(t.Context(), untrusted.URL+"/bootstrap.sh"); probe.err == nil {
+		t.Fatal("installer check accepted an unrelated CA")
+	}
 
 	// 1. The hub's own CA verifies the hub. This is what every agent does.
 	hubCA := x509.NewCertPool()
