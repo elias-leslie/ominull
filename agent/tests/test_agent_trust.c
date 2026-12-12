@@ -198,7 +198,7 @@ static void test_clock_proof(int64_t now) {
     expect("fresh clock challenge", strlen(T.clock_challenge) == 32 && strstr(report, T.clock_challenge));
     const char* answer = "{\"clock_proof\":" FX_CLOCK_PROOF ",\"enforcement_grants\":[" FX_G_ISO "]}";
     const char* end = answer + strlen(answer);
-    int64_t fast = now + 10800;
+    int64_t fast = now + 2 * 86400;
     expect("another heartbeat's proof cannot set the time", Trust_HeartbeatTime(&T, answer, end, fast) == fast);
     strcpy(T.clock_challenge, FX_CLOCK_CHALLENGE);
     T.clock_sent_ms = Trust_BootMillis() - 61000;
@@ -208,6 +208,12 @@ static void test_clock_proof(int64_t now) {
     Trust_ProcessHeartbeat(&T, answer, strlen(answer), fast);
     expect("signed time lets a fast host accept current isolation", T.state.isolated);
     expect("proof consumed once", Trust_HeartbeatTime(&T, answer, end, fast) == fast);
+    Trust_Bootstrap(&T, false, NULL, 0, NULL, 0, NULL, 0, now + 90);
+    strcpy(T.clock_challenge, FX_CLOCK_CHALLENGE);
+    T.clock_sent_ms = Trust_BootMillis();
+    const char* pending = "{\"clock_proof\":" FX_CLOCK_PROOF ",\"enforcement_grants\":[" FX_G_ISO_3 "]}";
+    Trust_ProcessHeartbeat(&T, pending, strlen(pending), now - 180);
+    expect("clock repair admits an isolation issued during the last heartbeat", T.state.isolated && T.state.iso_seen == FX_T0 + 80);
     remove_dir();
 }
 
@@ -219,7 +225,8 @@ static void test_bootstrap_clock(int64_t now) {
     beat(now, NULL, NULL, NULL, 0);
     init();
     expect("clock sync repairs untouched bootstrap marks on disk",
-           T.state.iso_seen == now && T.state.iso_at == now && T.state.mesh_seen == now && !T.state.isolated);
+           T.state.iso_seen == now - TRUST_SKEW_SECONDS && T.state.iso_at == T.state.iso_seen &&
+           T.state.mesh_seen == T.state.iso_seen && !T.state.isolated);
 
     Trust_Bootstrap(&T, false, NULL, 0, NULL, 0, NULL, 0, now + 10800);
     int64_t mark = ++T.state.iso_seen;

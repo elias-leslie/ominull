@@ -1805,9 +1805,9 @@ static inline bool Trust_ProcessHeartbeat(TrustContext* t, const char* resp, siz
      * and no grant. Never rewind an accepted or refused grant. */
     TrustState* s = &t->state;
     if (s->exists && !s->isolated && !s->meshCount && !s->iso_grant[0] && strcmp(s->source, "none") == 0 &&
-        s->iso_at == s->iso_seen && s->iso_at == s->mesh_seen && s->iso_at > now + TRUST_SKEW_SECONDS) {
+        s->iso_at == s->iso_seen && s->iso_at == s->mesh_seen && s->iso_at > now) {
         int64_t old = s->iso_at;
-        s->iso_at = s->iso_seen = s->mesh_seen = now;
+        s->iso_at = s->iso_seen = s->mesh_seen = now - TRUST_SKEW_SECONDS;
         if (!Trust_SaveState(t)) s->iso_at = s->iso_seen = s->mesh_seen = old;
     }
     if (t->mfloor_dirty && !t->untrusted && Trust_WriteFloors(t, t->mfloor, t->mfloorCount)) t->mfloor_dirty = false;

@@ -43,6 +43,10 @@ Platform. Recovery tools clear only Ominull-owned state.
 The hub dates a check-in when it arrives. Flows retain their observation
 times. A clock difference can also reflect a delayed upload. Check the
 reported offset against other evidence before attributing it to tampering.
+The hub audits the first observed discrepancy and changes of direction as
+`AGENT_CLOCK_SKEW`. A later report within tolerance records
+`AGENT_CLOCK_RECOVERED`. Missing timestamps cannot confirm recovery.
+The comparison starts fresh when the hub restarts.
 
 When the reported clock differs by more than the grant tolerance, the signer
 can return its current UTC time signed with the tenant policy key. A connected
@@ -54,7 +58,8 @@ still apply. Without a valid proof the agent checks against its local clock.
 TLS still needs a valid certificate. A machine too far out of sync to connect
 needs its clock corrected through another management path.
 
-An initial clock correction can repair an untouched bootstrap timestamp.
+An initial clock correction can repair an untouched bootstrap timestamp
+with the same tolerance used at first start.
 It cannot erase a processed grant or lift containment. The recovery timer
 measures awake time independently.
 

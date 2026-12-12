@@ -281,6 +281,36 @@ func TestAgentTrustDelivery(t *testing.T) {
 	}
 }
 
+func TestReportedClockChangesPreserveEvidence(t *testing.T) {
+	t.Parallel()
+	srv, store := setupTestServer(t)
+	defer store.Close()
+	seedEndpointRow(t, store, storage.Endpoint{ID: "clock"})
+	now := time.Now().Unix()
+	for _, at := range []int64{now, now + 10800, now + 10801, now - 180, now, now, now + 3600, 0} {
+		trustBeat(t, srv, "clock", &response.AgentTrustReport{V: 1, ClockUnix: at})
+	}
+	rows, err := store.ListAuditLogs("default", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var skew, restored int
+	for _, row := range rows {
+		if row.Resource != "clock" {
+			continue
+		}
+		switch row.Action {
+		case "AGENT_CLOCK_SKEW":
+			skew++
+		case "AGENT_CLOCK_RECOVERED":
+			restored++
+		}
+	}
+	if skew != 3 || restored != 1 {
+		t.Fatalf("clock transitions: %d skew, %d recovery", skew, restored)
+	}
+}
+
 func TestMonitorOnlyNarrowsManifest(t *testing.T) {
 	t.Parallel()
 	srv, store := setupTestServer(t)

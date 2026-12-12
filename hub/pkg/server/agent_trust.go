@@ -19,6 +19,7 @@ package server
 // a hub isolation only with a dead-man; see agent_trust.h).
 
 import (
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -248,8 +249,24 @@ func (s *Server) addTrustControl(ctx context.Context, resp map[string]interface{
 	seen.report.ClockChallenge = ""
 	s.trust.mu.Lock()
 	s.trust.init()
+	previous := s.trust.reports[ep.ID]
 	s.trust.reports[ep.ID] = seen
 	s.trust.mu.Unlock()
+
+	skew := seen.clockSkew()
+	if report.ClockUnix > 0 && cmp.Compare(previous.clockSkew(), 0) != cmp.Compare(skew, 0) {
+		action, details := "AGENT_CLOCK_RECOVERED", "Reported time is back within the grant tolerance."
+		if skew != 0 {
+			action = "AGENT_CLOCK_SKEW"
+			details = fmt.Sprintf("Agent time %s differed from hub receipt by %+d seconds.", time.Unix(report.ClockUnix, 0).UTC().Format(time.RFC3339), skew)
+		}
+		if err := s.store.RecordAudit(storage.AuditEntry{
+			ID: uuid.New().String(), TenantID: tenantID, Username: "hub", Resource: ep.ID,
+			Action: action, Details: details, Timestamp: seen.at.UTC(),
+		}); err != nil {
+			log.Printf("[!] audit %s: %v", action, err)
+		}
+	}
 
 	if report.Keys != "pinned" {
 		// Unsigned keys are not offered: an agent would refuse them anyway.
@@ -266,7 +283,7 @@ func (s *Server) addTrustControl(ctx context.Context, resp map[string]interface{
 	// Keep the hub's profile current while a new agent awaits its signed keys.
 	m := s.endpointManifest(ctx, tenantID, ep.ID, profile, false)
 	canVerify := report.PolicyKey || report.Keys == "pinned" || resp["trust"] != nil
-	if canVerify && seen.clockSkew() != 0 && report.ClockChallenge != "" {
+	if canVerify && skew != 0 && report.ClockChallenge != "" {
 		if proof, err := s.responseAuth.ClockProof(tenantID, report.ClockChallenge); err == nil {
 			resp["clock_proof"] = proof
 		}
