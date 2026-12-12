@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -49,12 +50,14 @@ func TestTelemetryPerformanceFeedback(t *testing.T) {
 		t.Fatalf("telemetry POST p95=%s exceeds 100ms budget; samples=%s", p95, durations(latencies))
 	}
 
-	// The handler must not acknowledge a batch until all event rows are durable.
-	// A second real request makes the expected count independent of any cached
-	// analytics response.
-	if got := countPerformanceEvents(store); got != 400000+14*64 {
-		t.Fatalf("persisted event count=%d, want %d", got, 400000+14*64)
+	var rows, samplesStored int64
+	if err := store.DB().QueryRow("SELECT COUNT(*), SUM(samples) FROM flows").Scan(&rows, &samplesStored); err != nil {
+		t.Fatal(err)
 	}
+	if rows < perfSeedRows || samplesStored != perfSeedRows+(samples+2)*64 {
+		t.Fatalf("fixture has %d rows and %d samples", rows, samplesStored)
+	}
+	t.Logf("stored %d flow rows, %d observations", rows, samplesStored)
 	coldAnalyticsStarted := time.Now()
 	if _, err := store.GetAnalyticsSummary(""); err != nil {
 		t.Fatalf("cold analytics summary: %v", err)
@@ -73,7 +76,7 @@ func TestTelemetryPerformanceFeedback(t *testing.T) {
 		t.Fatalf("cold topology graph=%s exceeds 1s budget", coldTopology)
 	}
 	t.Logf("cold topology graph=%s", coldTopology)
-	t.Logf("telemetry POST p95=%s p99=%s samples=%s", p95, latencies[len(latencies)-1], durations(latencies))
+	t.Logf("telemetry POST p95=%s samples=%s", p95, durations(latencies))
 }
 
 func newPerformanceServer(t *testing.T) (*Server, *storage.Store) {
@@ -95,13 +98,19 @@ func newPerformanceServer(t *testing.T) (*Server, *storage.Store) {
 	for i := range seed {
 		seed[i] = storage.Event{
 			TenantID: "default", EndpointID: "performance-endpoint",
-			Timestamp: time.Now().UTC().Add(-time.Duration(i%86400) * time.Second),
-			Layer:     "linux-socket-v1", Action: "PERMIT", Direction: "OUTBOUND", Protocol: 6,
-			SrcIP: "10.0.4.20", DstIP: "10.0.4.21", SrcPort: 4000, DstPort: 443,
+			Layer: "linux-socket-v1", Action: "PERMIT", Direction: "OUTBOUND", Protocol: 6,
+			SrcIP: "10.0.4.20", DstIP: fmt.Sprintf("10.0.%d.%d", 5+i/250, 1+i%250), SrcPort: 4000, DstPort: 443,
 			Country: "US", ProcessPath: "/usr/sbin/daemon",
 		}
 	}
+	// Use distinct peer-minute pairs. Replaying an identical batch measures
+	// the rollup counter rather than the cost of reading a populated store.
+	now := time.Now().UTC().Truncate(time.Minute)
 	for rows := 0; rows < perfSeedRows; rows += len(seed) {
+		at := now.Add(-time.Duration((perfSeedRows-rows)/len(seed)) * time.Minute)
+		for i := range seed {
+			seed[i].Timestamp = at
+		}
 		if err := store.InsertEventsBatch(seed); err != nil {
 			store.Close()
 			t.Fatalf("seeding performance rows at %d: %v", rows, err)
@@ -138,20 +147,6 @@ func postPerformanceBatch(t *testing.T, srv *Server, body []byte) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("telemetry POST status=%d body=%s", rec.Code, rec.Body.String())
 	}
-}
-
-func countPerformanceEvents(store *storage.Store) int64 {
-	rows, err := store.ListEvents("default", 1000)
-	if err != nil {
-		return -1
-	}
-	// ListEvents is intentionally capped. Analytics reports the durable total,
-	// and its cache is cold in this feedback loop.
-	summary, err := store.GetAnalyticsSummary("default")
-	if err != nil {
-		return int64(len(rows))
-	}
-	return summary.TotalEvents
 }
 
 func durations(v []time.Duration) []string {
