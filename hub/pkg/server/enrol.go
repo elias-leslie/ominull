@@ -12,20 +12,14 @@ import (
 	"ominull/hub/pkg/storage"
 )
 
-// Getting an agent onto a host that has none.
-//
-// The hub has always been able to generate an enrolment script for each
-// platform. The console could not: the three routes that serve them authenticate
-// with the admin key in the query string, and the console has no business
-// building a URL with the fleet's most privileged credential in it - that URL
-// lands in shell history, in proxy logs, and on the screen of whoever is looking
-// over the operator's shoulder. So the capability existed and had no door, and
-// the only way to add an endpoint was to already know the API.
-//
-// Two doors, then. The console fetches the rendered script over an ordinary
-// authenticated POST, which is how it copies and downloads it. For the case the
-// operator wants a one-line command, the command fetches only a generic script;
-// the one-use enrollment code is entered in the script's request body.
+func (s *Server) bootstrapOptions(r *http.Request, code string) bootstrap.Options {
+	opts := bootstrap.Options{HubURL: s.downloadBase(r), AgentVersion: s.agentVersion,
+		EnrollmentCode: code, UseSystemCA: s.agentUsesSystemCA()}
+	if !opts.UseSystemCA && s.pki != nil {
+		opts.CAPEM = s.pki.GetCAPEM()
+	}
+	return opts
+}
 
 type enrolmentPlatform struct {
 	key      string
@@ -44,7 +38,7 @@ func enrolmentPlatforms() []enrolmentPlatform {
 			key: "linux", label: "Linux", route: "/bootstrap.sh", filename: "ominull-install.sh",
 			generate: bootstrap.GenerateBash,
 			oneLiner: func(base string, _ ...string) string {
-				return fmt.Sprintf("curl -fsSL %q | sudo bash", base+"/bootstrap.sh")
+				return fmt.Sprintf("curl -fsS %q | sudo bash", base+"/bootstrap.sh")
 			},
 		},
 		{
@@ -54,7 +48,7 @@ func enrolmentPlatforms() []enrolmentPlatform {
 			// engine was never initialised, which is every Server Core box and
 			// any account that has not logged in interactively.
 			oneLiner: func(base string, _ ...string) string {
-				return fmt.Sprintf("iwr -UseBasicParsing '%s/bootstrap.ps1' | iex", base)
+				return fmt.Sprintf("iwr -UseBasicParsing -MaximumRedirection 0 '%s/bootstrap.ps1' | iex", base)
 			},
 		},
 	}
@@ -139,9 +133,7 @@ func (s *Server) handleEnrolmentScript(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	opts := bootstrap.Options{HubURL: s.downloadBase(r), AgentHubURL: s.agentHubURL,
-		LocationID: req.LocationID, RoleTag: req.Role, EndpointID: req.EndpointID,
-		AgentVersion: s.agentVersion, EnrollmentCode: code, UseSystemCA: s.agentUsesSystemCA()}
+	opts := s.bootstrapOptions(r, code)
 
 	body := map[string]interface{}{
 		"platform":        plat.key,
@@ -155,7 +147,7 @@ func (s *Server) handleEnrolmentScript(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.audit(r, "BOOTSTRAP_GENERATED", profile.ID,
-		"Rendered a "+plat.label+" installer backed by a body-only one-use enrollment profile")
+		"Rendered a "+plat.label+" installer backed by a "+profile.Kind+" enrollment profile")
 
 	if req.OneLiner {
 		base := s.downloadBase(r)

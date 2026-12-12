@@ -3,6 +3,7 @@
 package bootstrap
 
 import (
+	"encoding/base64"
 	"strings"
 
 	"ominull/hub/pkg/response"
@@ -14,10 +15,7 @@ import (
 // service argument, package property, or process argument.
 type Options struct {
 	HubURL         string
-	AgentHubURL    string
-	LocationID     string
-	RoleTag        string
-	EndpointID     string
+	CAPEM          []byte
 	AgentVersion   string
 	EnrollmentCode string
 	// UseSystemCA is true when the hub URL is expected to use a public
@@ -122,20 +120,10 @@ function Confirm-OminullPackage([string]$Dir, [string]$Package, [string]$Release
 # <<< ominull-verify`
 
 func (o Options) normalized() Options {
-	if o.AgentHubURL == "" {
-		o.AgentHubURL = o.HubURL
-	}
-	if o.RoleTag == "" {
-		o.RoleTag = "workstation"
-	}
-	if o.LocationID == "" {
-		o.LocationID = "loc-home"
-	}
 	if o.AgentVersion == "" {
 		o.AgentVersion = "0.0.0"
 	}
 	o.HubURL = strings.TrimRight(strings.TrimSpace(o.HubURL), "/")
-	o.AgentHubURL = strings.TrimRight(strings.TrimSpace(o.AgentHubURL), "/")
 	return o
 }
 
@@ -186,9 +174,6 @@ for tool in curl openssl dpkg sha256sum base64; do
 done
 
 HUB_URL=__HUB_URL__
-AGENT_HUB_URL=__AGENT_HUB_URL__
-ROLE_TAG=__ROLE_TAG__
-LOCATION_ID=__LOCATION_ID__
 VERSION=__VERSION__
 USE_SYSTEM_CA=__USE_SYSTEM_CA__
 PACKAGE="ominull-agent_${VERSION}_amd64.deb"
@@ -206,8 +191,7 @@ if [[ "$HUB_URL" == https://* ]]; then
         PIN_HUB_CA=0
         echo "[+] Using the operating system's public certificate trust."
     else
-        echo "[+] Fetching and validating the Ominull CA."
-        curl -k -fsSL --max-time 30 "$HUB_URL/api/v1/pki/ca.crt" -o "$TMP/ca.crt"
+        printf '%s' '__CA_BASE64__' | base64 -d > "$TMP/ca.crt"
         CURL_TLS=(--cacert "$TMP/ca.crt")
         openssl x509 -in "$TMP/ca.crt" -noout -subject >/dev/null
     fi
@@ -217,9 +201,9 @@ else
 fi
 
 echo "[+] Fetching native package $PACKAGE."
-curl -fsSL --max-time 60 "${CURL_TLS[@]}" "$HUB_URL/download/$PACKAGE" -o "$TMP/$PACKAGE"
-curl -fsSL --max-time 30 "${CURL_TLS[@]}" "$HUB_URL/download/$PACKAGE.sig" -o "$TMP/$PACKAGE.sig"
-curl -fsSL --max-time 30 "${CURL_TLS[@]}" "$HUB_URL/download/$PACKAGE.sha256" -o "$TMP/$PACKAGE.sha256"
+curl -fsS --max-time 60 "${CURL_TLS[@]}" "$HUB_URL/download/$PACKAGE" -o "$TMP/$PACKAGE"
+curl -fsS --max-time 30 "${CURL_TLS[@]}" "$HUB_URL/download/$PACKAGE.sig" -o "$TMP/$PACKAGE.sig"
+curl -fsS --max-time 30 "${CURL_TLS[@]}" "$HUB_URL/download/$PACKAGE.sha256" -o "$TMP/$PACKAGE.sha256"
 expected=$(awk 'NF { print $1; exit }' "$TMP/$PACKAGE.sha256")
 actual=$(sha256sum "$TMP/$PACKAGE" | awk '{ print $1 }')
 [ "$expected" = "$actual" ] || { echo "[-] Native package digest mismatch." >&2; exit 1; }
@@ -227,16 +211,22 @@ cat > "$TMP/release.pub" <<'OMINULL_RELEASE_KEY'
 __PUBLIC_KEY__OMINULL_RELEASE_KEY
 ominull_verify_package "$TMP" "$PACKAGE" || exit 1
 
-echo "[+] Installing through dpkg."
-dpkg -i "$TMP/$PACKAGE"
+echo "[+] Installing the verified Debian package."
+if command -v apt-get >/dev/null; then
+    DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends install "$TMP/$PACKAGE" </dev/null
+else
+    dpkg -i "$TMP/$PACKAGE" </dev/null
+fi
 
-echo "[+] Redeeming the one-use enrollment code."
+echo "[+] Redeeming the enrollment code."
 form=$(printf 'code=%s&platform=linux&hostname=%s' "$ENROLLMENT_CODE" "$(hostname)")
-bundle=$(printf '%s' "$form" | curl -fsSL --max-time 30 "${CURL_TLS[@]}" -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @- "$HUB_URL/api/v1/enrollment/redeem")
+bundle=$(printf '%s' "$form" | curl -fsS --max-time 30 "${CURL_TLS[@]}" -H 'Content-Type: application/x-www-form-urlencoded' --data-binary @- "$HUB_URL/api/v1/enrollment/redeem")
 json_field() { sed -n 's/.*"'"$1"'":"\([^"]*\)".*/\1/p'; }
 device_credential=$(printf '%s' "$bundle" | json_field device_credential)
 endpoint_id=$(printf '%s' "$bundle" | json_field endpoint_id)
 agent_hub_url=$(printf '%s' "$bundle" | json_field agent_hub_url)
+role=$(printf '%s' "$bundle" | json_field role_tag)
+location=$(printf '%s' "$bundle" | json_field location_id)
 [ -n "$device_credential" ] && [ -n "$endpoint_id" ] || { echo "[-] Hub returned no device identity." >&2; exit 1; }
 printf '%s' "$bundle" | json_field cert_pem | base64 -d > "$TMP/client.crt"
 printf '%s' "$bundle" | json_field key_pem | base64 -d > "$TMP/client.key"
@@ -246,23 +236,22 @@ cat <<CONF | /opt/ominull/bin/ominulld --configure-stdin
 hub_url=$agent_hub_url
 device_credential=$device_credential
 endpoint_id=$endpoint_id
-role_tag=$ROLE_TAG
-location_id=$LOCATION_ID
+role_tag=$role
+location_id=$location
 ca_source=$TMP/ca.crt
 pin_hub_ca=$PIN_HUB_CA
 client_cert_source=$TMP/client.crt
 client_key_source=$TMP/client.key
 CONF
 
-systemctl start ominull-agent.service
+systemctl --no-ask-password restart ominull-agent.service
+systemctl is-active --quiet ominull-agent.service
 echo "[+] Ominull Linux agent installed, enrolled, and started from $PACKAGE."
 `
 	return render(template, map[string]string{
-		"HUB_URL":       bashQuote(o.HubURL),
-		"AGENT_HUB_URL": bashQuote(o.AgentHubURL),
-		"ROLE_TAG":      bashQuote(o.RoleTag),
-		"LOCATION_ID":   bashQuote(o.LocationID),
-		"VERSION":       bashQuote(o.AgentVersion),
+		"HUB_URL":   bashQuote(o.HubURL),
+		"CA_BASE64": base64.StdEncoding.EncodeToString(o.CAPEM),
+		"VERSION":   bashQuote(o.AgentVersion),
 		"USE_SYSTEM_CA": func() string {
 			if o.UseSystemCA {
 				return "1"
@@ -294,58 +283,54 @@ if (-not $EnrollmentCode) { throw "Enrollment code is required." }`
 // argument.
 func GeneratePowerShell(o Options) string {
 	o = o.normalized()
-	endpoint := powershellQuote(o.EndpointID)
-	if o.EndpointID == "" {
-		endpoint = "''"
-	}
 	template := `# Ominull Windows native-package bootstrap
 $ErrorActionPreference = "Stop"
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw "Run this installer from an elevated PowerShell." }
 $HubURL = __HUB_URL__
-$AgentHubURL = __AGENT_HUB_URL__
-$RoleTag = __ROLE_TAG__
-$LocationID = __LOCATION_ID__
-$EndpointID = __ENDPOINT_ID__
+if ($HubURL -notlike 'https://*') { throw "Enrollment requires an HTTPS hub URL." }
 $Version = __VERSION__
 $UseSystemCA = __USE_SYSTEM_CA__
 $Package = "ominull-agent-windows-$Version.msi"
 $Temp = Join-Path $env:TEMP ("ominull-bootstrap-" + [Guid]::NewGuid().ToString("N"))
-New-Item -ItemType Directory -Path $Temp | Out-Null
 ` + codePowerShell(o) + `
 ` + powershellVerify + `
 try {
+    New-Item -ItemType Directory -Path $Temp | Out-Null
     $ca = Join-Path $Temp "ca.crt"
     $CurlTLS = @()
     $PinHubCA = 1
     $msi = Join-Path $Temp $Package
-    $sig = "$msi.sig"
     $digest = "$msi.sha256"
     if ($UseSystemCA) {
         $PinHubCA = 0
         $CurlTLS = @('--ssl-no-revoke')
         Write-Host "[+] Using the operating system's public certificate trust."
     } else {
-        Write-Host "[+] Fetching and validating the Ominull CA."
-        curl.exe -k --ssl-no-revoke -fsSL --max-time 30 "$HubURL/api/v1/pki/ca.crt" -o $ca
+        [IO.File]::WriteAllBytes($ca, [Convert]::FromBase64String('__CA_BASE64__'))
         $CurlTLS = @('--cacert', $ca, '--ssl-no-revoke')
-        certutil.exe -addstore -f Root $ca | Out-Null
     }
-    curl.exe @CurlTLS -fsSL --max-time 60 "$HubURL/download/$Package" -o $msi
-    curl.exe @CurlTLS -fsSL --max-time 30 "$HubURL/download/$Package.sig" -o $sig
-    curl.exe @CurlTLS -fsSL --max-time 30 "$HubURL/download/$Package.sha256" -o $digest
+    foreach ($part in @($Package, "$Package.sig", "$Package.sha256")) {
+        curl.exe @CurlTLS -fsS --max-time 60 "$HubURL/download/$part" -o (Join-Path $Temp $part)
+        if ($LASTEXITCODE -ne 0) { throw "Download failed for $part. Check the agent URL and package availability." }
+    }
     $expected = (Get-Content -LiteralPath $digest | Where-Object { $_.Trim() } | Select-Object -First 1).Split()[0]
     $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $msi).Hash.ToLowerInvariant()
     if ($expected.ToLowerInvariant() -ne $actual) { throw "native package digest mismatch" }
     $publicKeyPem = @'
 __PUBLIC_KEY__'@
     if (-not (Confirm-OminullPackage -Dir $Temp -Package $Package -ReleaseKeyPem $publicKeyPem)) { throw "native package signature mismatch" }
+    if ($PinHubCA) {
+        certutil.exe -addstore -f Root $ca | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Could not install the Ominull CA." }
+    }
     Write-Host "[+] Installing through Windows Installer."
-    $install = Start-Process msiexec.exe -ArgumentList @('/i', $msi, '/qn', '/norestart', 'REBOOT=ReallySuppress') -Wait -PassThru
+    $install = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart', 'REBOOT=ReallySuppress') -Wait -PassThru
     if ($install.ExitCode -ne 0 -and $install.ExitCode -ne 3010) { throw "MSI failed with exit code $($install.ExitCode)" }
 
     $form = "code=$([uri]::EscapeDataString($EnrollmentCode))&platform=windows&hostname=$([uri]::EscapeDataString($env:COMPUTERNAME))"
     $bundlePath = Join-Path $Temp "bundle.json"
-    $form | curl.exe @CurlTLS -fsSL --max-time 30 -H "Content-Type: application/x-www-form-urlencoded" --data-binary '@-' "$HubURL/api/v1/enrollment/redeem" -o $bundlePath
+    $form | curl.exe @CurlTLS -fsS --max-time 30 -H "Content-Type: application/x-www-form-urlencoded" --data-binary '@-' "$HubURL/api/v1/enrollment/redeem" -o $bundlePath
+    if ($LASTEXITCODE -ne 0) { throw "Enrollment failed. Check the invitation and the agent URL." }
     $bundle = Get-Content -LiteralPath $bundlePath -Raw | ConvertFrom-Json
     if (-not $bundle.device_credential -or -not $bundle.pfx_base64) { throw "hub returned no device identity" }
     $pfx = Join-Path $Temp "client.pfx"
@@ -355,8 +340,8 @@ __PUBLIC_KEY__'@
 hub_url=$($bundle.agent_hub_url)
 device_credential=$($bundle.device_credential)
 endpoint_id=$($bundle.endpoint_id)
-role_tag=$RoleTag
-location_id=$LocationID
+role_tag=$($bundle.role_tag)
+location_id=$($bundle.location_id)
 ca_source=$caSource
 pin_hub_ca=$PinHubCA
 client_pfx_source=$pfx
@@ -364,22 +349,21 @@ client_pfx_source=$pfx
     $agent = Join-Path $env:ProgramFiles "Ominull\ominulld.exe"
     $config | & $agent --configure-stdin
     if ($LASTEXITCODE -ne 0) { throw "agent configuration failed with exit code $LASTEXITCODE" }
-    Restart-Service -Name ominulld -Force -ErrorAction SilentlyContinue
-    if ((Get-Service -Name ominulld -ErrorAction SilentlyContinue).Status -ne 'Running') {
-        Start-Service -Name ominulld -ErrorAction SilentlyContinue
+    if ((Get-Service -Name ominulld).Status -eq 'Running') {
+        Restart-Service -Name ominulld -Force
+    } else {
+        Start-Service -Name ominulld
     }
+    if ((Get-Service -Name ominulld).Status -ne 'Running') { throw "The Ominull service did not start." }
     Write-Host "[+] Ominull Windows agent installed, enrolled, and started from $Package."
 } finally {
     Remove-Item -LiteralPath $Temp -Recurse -Force -ErrorAction SilentlyContinue
 }
 `
 	return render(template, map[string]string{
-		"HUB_URL":       powershellQuote(o.HubURL),
-		"AGENT_HUB_URL": powershellQuote(o.AgentHubURL),
-		"ROLE_TAG":      powershellQuote(o.RoleTag),
-		"LOCATION_ID":   powershellQuote(o.LocationID),
-		"ENDPOINT_ID":   endpoint,
-		"VERSION":       powershellQuote(o.AgentVersion),
+		"HUB_URL":   powershellQuote(o.HubURL),
+		"CA_BASE64": base64.StdEncoding.EncodeToString(o.CAPEM),
+		"VERSION":   powershellQuote(o.AgentVersion),
 		"USE_SYSTEM_CA": func() string {
 			if o.UseSystemCA {
 				return "$true"

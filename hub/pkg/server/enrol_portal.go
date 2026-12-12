@@ -8,26 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"ominull/hub/pkg/bootstrap"
 	"ominull/hub/pkg/storage"
 )
-
-// The self-service enrolment portal.
-//
-// An administrator opens an enrolment window for a network; from then until it
-// expires, anyone standing at a machine on that network can browse here and be
-// handed the exact one-line command for the operating system they are on. That
-// is the whole of it. What it replaces is an operator minting install links one
-// at a time in the console while somebody else walks between desks.
-//
-// The portal mints a one-use enrollment profile. The window only decides who is
-// allowed to cause one to be minted, and it is bounded by source network,
-// expiry, a use budget and optionally a passcode.
-//
-// The page is deliberately not the console. It shares no script, no stylesheet
-// and no session with it: it is served to whatever is on the LAN, so it renders
-// from one self-contained template with its own strict policy, and the only
-// thing it can do is ask for an install command for itself.
 
 // portalOSFromAgent guesses which command to offer first. It is a convenience
 // and never an authorisation - the visitor can pick either retained platform.
@@ -197,12 +179,7 @@ func (s *Server) portalMint(w http.ResponseWriter, r *http.Request, addr string,
 	view.WindowLabel = window.Label
 	view.Command = plat.oneLiner(s.downloadBase(r))
 	view.Filename = plat.filename
-	view.Script = plat.generate(bootstrap.Options{
-		HubURL: s.downloadBase(r), AgentHubURL: s.agentHubURL,
-		LocationID: window.LocationID, RoleTag: window.Role,
-		AgentVersion: s.agentVersion, EnrollmentCode: code,
-		UseSystemCA: s.agentUsesSystemCA(),
-	})
+	view.Script = plat.generate(s.bootstrapOptions(r, code))
 	view.Code = code
 	view.ProfileID = profile.ID
 	view.ExpiresIn = enrollmentExpiresIn(profile)
@@ -330,7 +307,7 @@ textarea:focus{outline:2px solid var(--brand);outline-offset:1px}
     </ol>
     <div class="choice">
     <h2>Or use a terminal command</h2>
-    <p>Run this generic command on the target, then enter the code when prompted:</p>
+    <p>If this machine already trusts the hub certificate, run the command and enter the code when prompted. Otherwise use the download above.</p>
     <pre id="code">{{.Code}}</pre>
     <pre id="cmd">{{.Command}}</pre>
     <div class="actions"><button type="button" id="copy" class="ghost">Copy command</button><button type="button" id="copy-code" class="ghost">Copy code</button></div>

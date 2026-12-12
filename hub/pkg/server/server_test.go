@@ -62,6 +62,9 @@ func TestBootstrapGenerators(t *testing.T) {
 		if !strings.Contains(w.Body.String(), "/api/v1/enrollment/redeem") {
 			t.Errorf("%s: generic script has no body-only enrollment call", path)
 		}
+		if strings.Contains(w.Body.String(), " -k ") || !strings.Contains(w.Body.String(), base64.StdEncoding.EncodeToString(srv.pki.GetCAPEM())) {
+			t.Errorf("%s: installer must carry the public hub CA and verify the first download", path)
+		}
 		if strings.Contains(w.Body.String(), "mock_admin_token") || strings.Contains(w.Body.String(), "mock_tenant_token") {
 			t.Errorf("%s: generic bootstrap contains a static hub credential", path)
 		}
@@ -88,7 +91,9 @@ func TestBootstrapGenerators(t *testing.T) {
 			name: "powershell",
 			path: "/bootstrap.ps1",
 			want: []string{
-				"/api/v1/pki/ca.crt",
+				base64.StdEncoding.EncodeToString(srv.pki.GetCAPEM()),
+				"role_tag=$($bundle.role_tag)",
+				"location_id=$($bundle.location_id)",
 				`$Package = "ominull-agent-windows-$Version.msi"`,
 				"msiexec.exe",
 				"/qn",
@@ -104,10 +109,12 @@ func TestBootstrapGenerators(t *testing.T) {
 			want: []string{
 				`PACKAGE="ominull-agent_${VERSION}_amd64.deb"`,
 				"dpkg -i",
-				"/api/v1/pki/ca.crt",
+				base64.StdEncoding.EncodeToString(srv.pki.GetCAPEM()),
+				"json_field role_tag",
+				"json_field location_id",
 				"/api/v1/enrollment/redeem",
 				"--configure-stdin",
-				"systemctl start ominull-agent.service",
+				"systemctl --no-ask-password restart ominull-agent.service",
 			},
 		},
 	} {

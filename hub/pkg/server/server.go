@@ -1794,7 +1794,7 @@ func (s *Server) handleBootstrapPS1(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "bootstrap credentials must be supplied by the enrollment body, not a URL")
 		return
 	}
-	opts := bootstrap.Options{HubURL: s.downloadBase(r), AgentHubURL: s.agentHubURL, AgentVersion: s.agentVersion, UseSystemCA: s.agentUsesSystemCA()}
+	opts := s.bootstrapOptions(r, "")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Write([]byte(bootstrap.GeneratePowerShell(opts)))
@@ -1809,7 +1809,7 @@ func (s *Server) handleBootstrapSH(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "bootstrap credentials must be supplied by the enrollment body, not a URL")
 		return
 	}
-	opts := bootstrap.Options{HubURL: s.downloadBase(r), AgentHubURL: s.agentHubURL, AgentVersion: s.agentVersion, UseSystemCA: s.agentUsesSystemCA()}
+	opts := s.bootstrapOptions(r, "")
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Write([]byte(bootstrap.GenerateBash(opts)))
