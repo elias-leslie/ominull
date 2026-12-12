@@ -26,11 +26,14 @@ func (s *Server) validateEnrollmentProfileTarget(kind, tenantID, locationID, end
 		return errors.New("client does not exist")
 	}
 	locationID = strings.TrimSpace(locationID)
+	locations, err := s.store.ListLocations(tenantID)
+	if err != nil {
+		return errors.New("location could not be validated")
+	}
+	if len(locations) == 0 {
+		return errors.New("Create a location for this client before issuing an installer.")
+	}
 	if locationID != "" {
-		locations, err := s.store.ListLocations(tenantID)
-		if err != nil {
-			return errors.New("location could not be validated")
-		}
 		found := false
 		for _, location := range locations {
 			if location.ID == locationID {

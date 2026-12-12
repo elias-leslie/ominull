@@ -147,16 +147,28 @@ func (s *Store) CreateEnrollmentProfile(p EnrollmentProfile, ttl time.Duration) 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if p.EndpointID != "" {
-		var owner string
-		err := s.db.QueryRow("SELECT tenant_id FROM endpoints WHERE id = ?", p.EndpointID).Scan(&owner)
+		var owner, location string
+		err := s.db.QueryRow("SELECT tenant_id,location_id FROM endpoints WHERE id = ?", p.EndpointID).Scan(&owner, &location)
 		if err != nil && err != sql.ErrNoRows {
 			return EnrollmentProfile{}, "", err
 		}
 		if err == nil && owner != p.TenantID {
 			return EnrollmentProfile{}, "", ErrEnrollmentConflict
 		}
+		p.LocationID = cmp.Or(p.LocationID, location)
 	}
-	_, err := s.db.Exec(`INSERT INTO enrollment_profiles
+	var name string
+	err := s.db.QueryRow(enrollmentLocationSQL, p.TenantID, p.LocationID, p.LocationID).Scan(&p.LocationID, &name)
+	if err == sql.ErrNoRows {
+		return EnrollmentProfile{}, "", errors.New("Choose a location for this client or create one before issuing an installer.")
+	}
+	if err != nil {
+		return EnrollmentProfile{}, "", err
+	}
+	if err := validateEnrollmentConfig(p.Role, p.LocationID); err != nil {
+		return EnrollmentProfile{}, "", err
+	}
+	_, err = s.db.Exec(`INSERT INTO enrollment_profiles
 		(id, kind, platform, tenant_id, location_id, role, endpoint_id, code_hash,
 		 created_by, created_at, expires_at, max_uses, used)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
@@ -210,19 +222,9 @@ func checkEnrollmentProfile(row *sql.Row, platform string) (EnrollmentProfile, e
 	return p, nil
 }
 
-// RedeemEnrollmentProfile spends one use without provisioning a device.
-func (s *Store) RedeemEnrollmentProfile(code, platform string) (EnrollmentProfile, error) {
-	p, _, err := s.redeemEnrollment(code, platform, nil)
-	return p, err
-}
-
 // EnrollDevice returns the effective assignment and the new credential together.
 // Only the stored profile can authorize replacing an existing endpoint.
 func (s *Store) EnrollDevice(code, platform string, ep Endpoint) (EnrollmentProfile, string, error) {
-	return s.redeemEnrollment(code, platform, &ep)
-}
-
-func (s *Store) redeemEnrollment(code, platform string, ep *Endpoint) (EnrollmentProfile, string, error) {
 	code = strings.TrimSpace(code)
 	if code == "" {
 		return EnrollmentProfile{}, "", EnrollmentCodeError("enrollment code is required")
@@ -243,28 +245,26 @@ func (s *Store) redeemEnrollment(code, platform string, ep *Endpoint) (Enrollmen
 		return EnrollmentProfile{}, "", err
 	}
 	p.Used++
-	var credential string
-	if ep != nil {
-		if err := registerEnrollment(tx, p, ep); err != nil {
-			return EnrollmentProfile{}, "", err
-		}
-		credential, _, err = issueDeviceCredential(tx, ep.ID)
-		if err != nil {
-			return EnrollmentProfile{}, "", err
-		}
-		p.Role, p.LocationID = ep.RoleTag, ep.LocationID
+	if err := registerEnrollment(tx, p, &ep); err != nil {
+		return EnrollmentProfile{}, "", err
 	}
+	credential, _, err := issueDeviceCredential(tx, ep.ID)
+	if err != nil {
+		return EnrollmentProfile{}, "", err
+	}
+	p.Role, p.LocationID = ep.RoleTag, ep.LocationID
 	if err := tx.Commit(); err != nil {
 		return EnrollmentProfile{}, "", err
 	}
-	if ep != nil {
-		// A failed asset projection must not strand an already rotated credential.
-		if err := s.upsertAssetFromEndpointLocked(*ep); err != nil {
-			log.Printf("projecting enrollment for %s onto the asset graph: %v", ep.ID, err)
-		}
+	// A failed asset projection must not strand an already rotated credential.
+	if err := s.upsertAssetFromEndpointLocked(ep); err != nil {
+		log.Printf("projecting enrollment for %s onto the asset graph: %v", ep.ID, err)
 	}
 	return p, credential, nil
 }
+
+const enrollmentLocationSQL = `SELECT l.id, l.name FROM locations l JOIN tenants t ON t.id = l.tenant_id
+		WHERE t.id = ? AND (? = '' OR l.id = ?) ORDER BY l.created_at, l.id LIMIT 1`
 
 func registerEnrollment(tx *sql.Tx, p EnrollmentProfile, ep *Endpoint) error {
 	if !enrollmentEndpointID.MatchString(ep.ID) || (p.EndpointID != "" && ep.ID != p.EndpointID) {
@@ -284,8 +284,7 @@ func registerEnrollment(tx *sql.Tx, p EnrollmentProfile, ep *Endpoint) error {
 	ep.TenantID = p.TenantID
 	ep.RoleTag = cmp.Or(p.Role, role, "workstation")
 	ep.LocationID = cmp.Or(p.LocationID, location)
-	err = tx.QueryRow(`SELECT l.id, l.name FROM locations l JOIN tenants t ON t.id = l.tenant_id
-		WHERE t.id = ? AND (? = '' OR l.id = ?) ORDER BY l.created_at, l.id LIMIT 1`,
+	err = tx.QueryRow(enrollmentLocationSQL,
 		ep.TenantID, ep.LocationID, ep.LocationID).Scan(&ep.LocationID, &ep.LocationName)
 	if err == sql.ErrNoRows {
 		return ErrEnrollmentAssignment
