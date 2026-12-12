@@ -2,7 +2,7 @@
 Ominull is an endpoint telemetry, detection and containment hub for operators managing Linux and Windows devices. It pairs a fleet console, observed network evidence, device identity and bounded response controls with agents on each machine, all served from a self-hosted Linux hub.
 
 ## Now
-- Verify the signed Ominull build on a clean systemd host, a hosted network and native Windows before the hub-first rollout (plan: docs/PRODUCTION_READINESS.md)
+- Verify the public hosted route and Windows SSH push with release-signed packages before the hub-first rollout (plan: docs/PRODUCTION_READINESS.md)
 ## Next
 - Trust fabric leftover: a full 12-hour owner dead-man timer has never been waited out; it held 39 minutes on Linux and 6 on Windows, and the 5-minute timer released on both. Unexplained on Windows 1.8.122: in one moved-hub drill, about a minute after isolate was sent, a lookup failed and another program on VM 110 reached the hub's real address (alert 138873ae); after the move that address was closed to it, and the next run didn't probe it before the move, so check whether isolation applied late or a path stayed open. Tested but not seen live: the Windows agent's hourly retry of a dropped certificate (plan: docs/TRUST_FABRIC.md)
 ## Later

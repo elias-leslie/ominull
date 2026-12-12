@@ -49,14 +49,38 @@ any outstanding release requirements visible until proved.
   and scan observations. Certificate checks run on demand. Incident actions
   match the endpoint and client. Bulk results, pending requests, stale
   reports, refusals and conflicting reports stay visible.
-- Manual and SSH installs completed setup and kept certificate evidence
-  after restart. The isolated Linux test ran the hub as an unprivileged
-  service with read-only configuration. Push used OpenSSH over loopback
-  and verified the previous signed agent package. Service management was
-  simulated. A test client sent synthetic traffic over mutual TLS.
-- Hosted checks used a test identity provider. Windows checks used package
-  inspection, PowerShell and Wine. The console passed the browser suite.
-  The install sheet and SSH command fit a 320-pixel viewport.
+- On clean Ubuntu 24.04 VMs, APT started the unprivileged hub under systemd.
+  The packages used a disposable signing key. Manual installation and
+  OpenSSH push across a routed network produced two distinct assets. The
+  hub verified both certificates and stored real process traffic from both
+  agents. The hub and agent survived reboots. The hub verified the requested
+  replacement certificate on the next connection.
+- Before the tenant keys were signed, the first run sent a manifest that
+  the agent could not verify. The hub now holds it until the agent has the
+  policy key or receives the signed bundle with it. A fresh install confirmed
+  that the agent accepted the first profile without a spurious refusal.
+- The Linux test covered the missing DHCP rule with the proposed baseline
+  for that machine. During isolation a separate connection failed and the
+  agent kept reporting. Isolation held across a hub reboot. Release restored
+  the connection and the agent confirmed it.
+- In a disposable Windows 11 VM, an MSI upgrade left the previous executable
+  on disk. The corrected upgrade replaced it and preserved the client
+  certificate. The installer checks the installed binary before redeeming
+  the invitation. The hub verified the agent and received its traffic.
+- On Windows another application reached the original hub address during
+  confirmed isolation. A later address was restricted to the agent. With the
+  fix, the application failed to connect at both addresses. The agent followed
+  the address change and reported through a reboot. Release restored access.
+  Linux limits that connection by service account, so other processes running
+  as the same user can still use it.
+- In the routed Linux lab, isolation and release each worked with the agent
+  three hours ahead and three minutes behind. A separate application lost
+  and regained access both times. The hub reported the offsets and cleared
+  the warning after synchronization. Signed fixtures also cover a two-day
+  difference, stale replies, replay and an outstanding command at first sync.
+  [Clock disagreement](TRUST_FABRIC.md#clock-disagreement) explains the limits.
+- The console passed the browser suite. Asset sorting, page selection, the
+  install sheet and the SSH command fit a 320-pixel viewport.
 
 ## Performance evidence
 
@@ -81,11 +105,13 @@ before introducing a summary view or changing retention.
 
 ## Release evidence still needed
 
-- Exercise the new signed build on a clean systemd host and a hosted client
-  network. Push to a separate machine and verify off-network agent traffic.
-- Verify Windows install, service restart, isolation, recovery, release and
-  certificate retry on native Windows. Follow the outstanding timed and
-  moved-hub checks in [Trust fabric](TRUST_FABRIC.md).
+- Check the release-signed packages and public agent route in a hosted
+  environment with real DNS and identity services. The isolated checks
+  used separate hostnames, routed subnets and a test identity provider.
+- Verify SSH push to a Windows host running OpenSSH. The Windows VM used
+  the native MSI over a lab management channel. The hourly retry after a
+  dropped Windows certificate and the full 12-hour offline recovery period
+  still need elapsed-time evidence.
 - Use the [release runbook](RELEASE.md) for the hub-first rollout. Compare
   real storage growth and query latency before and after a full busy day.
   Treat an offline machine as unobserved until it reports again.

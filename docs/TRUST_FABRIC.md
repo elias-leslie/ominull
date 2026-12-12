@@ -140,9 +140,10 @@ if the hub comes back still wanting the isolation it goes straight back on.
 
 A hub that changes address while a machine is isolated is followed. While the hub
 isn't answering, the agent looks its name up again and adds any new address beside
-the old, on the hub's TCP port only, below the blocks, and closed to other programs
-(on Linux, programs not running as the agent's user, root; on Windows, any other
-program). It stays that way through this isolation, since a lookup alone could come
+the old. Both addresses allow only the hub's TCP port, below the blocks. Windows
+restricts that connection to the agent executable. Linux restricts it to the
+agent's user, so other root processes can also use it.
+It stays that way through this isolation, since a lookup alone could come
 from whoever is keeping the hub quiet; the next policy change rebuilds from a fresh
 lookup, as any apply does. This needs rules this run of the agent built and a name it
 can look up, which under isolation means a resolver in the baseline; after a restart,
