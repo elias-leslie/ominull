@@ -147,8 +147,12 @@ func TestAgentTrustDelivery(t *testing.T) {
 
 	// Keys are offered only with the release key's signature over them.
 	fresh := &response.AgentTrustReport{V: 1, Keys: "missing"}
-	if _, ok := trustBeat(t, srv, "ep-a", fresh)["trust"]; ok {
+	pending := trustBeat(t, srv, "ep-a", fresh)
+	if _, ok := pending["trust"]; ok {
 		t.Fatal("unsigned keys offered")
+	}
+	if _, ok := pending["capability_manifest"]; ok {
+		t.Fatal("fresh agent received a manifest before it could verify the policy key")
 	}
 	sig := signTrustBundle(t, srv, keys)
 	out := trustBeat(t, srv, "ep-a", fresh)
@@ -264,7 +268,7 @@ func TestMonitorOnlyNarrowsManifest(t *testing.T) {
 	srv, store := setupTestServer(t)
 	defer store.Close()
 	seedEndpointRow(t, store, storage.Endpoint{ID: "ep-h", ResponseCapabilities: `{"isolate":true}`})
-	out := trustBeat(t, srv, "ep-h", &response.AgentTrustReport{V: 1, Keys: "missing"})
+	out := trustBeat(t, srv, "ep-h", &response.AgentTrustReport{V: 1, Keys: "pinned", PolicyKey: true})
 	var m response.CapabilityManifest
 	_ = json.Unmarshal(out["capability_manifest"], &m)
 	if m.Profile != "respond" {

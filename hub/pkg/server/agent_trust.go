@@ -247,7 +247,10 @@ func (s *Server) addTrustControl(ctx context.Context, resp map[string]interface{
 	} else if report.ManifestSeq == 0 {
 		profile = initialProfile(ep)
 	}
-	if m := s.endpointManifest(ctx, tenantID, ep.ID, profile, false); m != nil && m.Seq != report.ManifestSeq {
+	// Keep the hub's profile current while a new agent awaits its signed keys.
+	m := s.endpointManifest(ctx, tenantID, ep.ID, profile, false)
+	canVerify := report.PolicyKey || report.Keys == "pinned" || resp["trust"] != nil
+	if canVerify && m != nil && m.Seq != report.ManifestSeq {
 		resp["capability_manifest"] = m
 	}
 
