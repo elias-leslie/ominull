@@ -1055,7 +1055,7 @@ func shellEnd(args []string) error {
 	return nil
 }
 
-// cmdEnrol: LAN self-enrolment windows. Opening one is authorized by the hub;
+// cmdEnrol: single-host push and LAN self-enrolment windows. Opening one is authorized by the hub;
 // listing and closing do not need it.
 func (c *APIClient) cmdEnrol(args []string) error {
 	action := "list"
@@ -1063,6 +1063,8 @@ func (c *APIClient) cmdEnrol(args []string) error {
 		action, args = args[0], args[1:]
 	}
 	switch action {
+	case "push":
+		return c.enrolPush(args)
 	case "list":
 		raw, err := c.doRequest(http.MethodGet, "/api/v1/enrolment/windows", nil)
 		if err != nil {
@@ -1137,7 +1139,7 @@ func (c *APIClient) cmdEnrol(args []string) error {
 		fmt.Fprintf(os.Stderr, "[+] Enrolment window %s closed.\n", args[0])
 		return nil
 	}
-	return errors.New("usage: ominullctl enrol list | open --cidr NETS [...] | close WINDOW_ID")
+	return errors.New("usage: ominullctl enrol list | open --cidr NETS [...] | close WINDOW_ID | push --help")
 }
 
 // shellRaw: ominullctl shell raw ENDPOINT TEXT [WAIT_S] types TEXT (\n and

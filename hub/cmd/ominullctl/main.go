@@ -1453,7 +1453,10 @@ Fleet & CyberOps Commands:
   maint settings [ENDPOINT]               Effective package settings (fleet, or one host)
   maint set PKG|@CATEGORY [--endpoint ID] [--on|--off] [--mode M] [--every R] [NAME=VALUE|NAME=default...] [--reason T] [--until D] [--reset]
                                           Change a fleet default or a host override
-  enrol list|open|close                   LAN self-enrolment windows 
+  enrol list|open|close                   LAN self-enrolment windows
+  enrol push --platform linux|windows [--location SITE] [--role ROLE] [--tenant-id ID] [--sudo] [user@]HOST
+                                          Install on one known SSH host as root or Windows administrator.
+                                          Use --sudo for noninteractive Linux sudo. Defaults to --tenant and role workstation.
 
 Forensics & Response Commands:
   response jobs list|cancel <id>          Inspect and manage durable response jobs
