@@ -683,53 +683,7 @@ static bool HubTransportReady(const LINUX_AGENT_CONFIG* config) {
     return true;
 }
 
-/* The curl flags that make a hub connection verifiable: trust this CA and no
- * other, refuse to follow a redirect off TLS, and present this endpoint's own
- * certificate. Without --proto a redirect to http:// would hand the device credential
- * over in the clear on the next hop. */
-#define HUB_CURL_ARGS_LEN 1024
-/* The hub answers a rejected batch with a status and a body, and curl reports
- * both as success. The marker splits the status back off the response and
- * makes a refusal visible, because an agent whose credentials the hub no
- * longer accepts is otherwise indistinguishable, in its own log, from one
- * that is working. */
 #define HUB_STATUS_MARKER "OMINULL_HTTP:"
-static void HubCurlSecurityArgs(const LINUX_AGENT_CONFIG* config, char* out, size_t outLen) {
-    if (!HubUsesTLS(config)) {
-        out[0] = '\0';
-        return;
-    }
-
-    /* The client certificate is added only when both halves are present and
-     * readable. Passing --cert for a file curl cannot open fails the request
-     * outright, which would turn a half-finished enrolment into an endpoint
-     * that has stopped reporting rather than one that has not started
-     * presenting a certificate yet.
-     *
-     * One snprintf per case rather than an append: the paths are bounded by the
-     * config struct, so a single call has a maximum length the compiler can
-     * check against HUB_CURL_ARGS_LEN. Appending to the first string leaves it
-     * unable to prove anything about what is left. */
-	bool pin = config->pin_hub_ca && config->ca_path[0];
-	if (config->client_cert_path[0] && config->client_key_path[0] &&
-        access(config->client_cert_path, R_OK) == 0 && access(config->client_key_path, R_OK) == 0) {
-		if (pin) {
-			snprintf(out, outLen,
-					 "--cacert \"%s\" --proto =https --proto-redir =https --cert \"%s\" --key \"%s\"",
-					 config->ca_path, config->client_cert_path, config->client_key_path);
-		} else {
-			snprintf(out, outLen,
-					 "--proto =https --proto-redir =https --cert \"%s\" --key \"%s\"",
-					 config->client_cert_path, config->client_key_path);
-		}
-    } else {
-		if (pin) {
-			snprintf(out, outLen, "--cacert \"%s\" --proto =https --proto-redir =https", config->ca_path);
-		} else {
-			snprintf(out, outLen, "--proto =https --proto-redir =https");
-		}
-    }
-}
 
 static void GetPrimaryNetworkInfo(char* outIp, size_t ipLen, char* outMac, size_t macLen) {
     /* Report nothing rather than something invented.
@@ -1134,7 +1088,7 @@ typedef struct {
     uint16_t dst_port;
     uint8_t protocol;
     uint32_t process_id;
-    uint64_t last_reported;
+    time_t last_reported;
     bool valid;
 } FLOW_DEDUP_SLOT;
 
@@ -1143,34 +1097,36 @@ static FLOW_DEDUP_SLOT g_FlowDedup[FLOW_DEDUP_CAP];
 
 static bool ShouldReportFlow(const char* dst_ip, uint16_t dst_port, uint8_t proto, uint32_t pid, uint64_t bytesIn, uint64_t bytesOut) {
     if (strcmp(dst_ip, "127.0.0.1") == 0 || strcmp(dst_ip, "::1") == 0) return false;
-    
-    // Always report if there is active byte movement
-    if (bytesIn > 0 || bytesOut > 0) return true;
+    if (bytesIn || bytesOut) return true;
 
-    time_t now = time(NULL);
+    struct timespec tick;
+    if (clock_gettime(CLOCK_MONOTONIC, &tick) != 0) return true;
     uint64_t hash = (uint64_t)dst_port * 2654435761u ^ (uint64_t)pid ^ (uint64_t)proto;
     for (const char* p = dst_ip; *p; p++) hash = (hash * 33) ^ (unsigned char)*p;
-    
+
     size_t start = (size_t)(hash & (FLOW_DEDUP_CAP - 1));
+    FLOW_DEDUP_SLOT* slot = NULL;
     for (size_t probe = 0; probe < FLOW_DEDUP_CAP; probe++) {
-        FLOW_DEDUP_SLOT* slot = &g_FlowDedup[(start + probe) & (FLOW_DEDUP_CAP - 1)];
-        if (!slot->valid) {
-            slot->valid = true;
-            snprintf(slot->dst_ip, sizeof(slot->dst_ip), "%s", dst_ip);
-            slot->dst_port = dst_port;
-            slot->protocol = proto;
-            slot->process_id = pid;
-            slot->last_reported = (uint64_t)now;
-            return true; // Novel flow on first seen
+        FLOW_DEDUP_SLOT* entry = &g_FlowDedup[(start + probe) & (FLOW_DEDUP_CAP - 1)];
+        if (!entry->valid) {
+            if (!slot) slot = entry;
+            break;
         }
-        if (slot->dst_port == dst_port && slot->protocol == proto && slot->process_id == pid && strcmp(slot->dst_ip, dst_ip) == 0) {
-            if ((uint64_t)now >= slot->last_reported + 30) {
-                slot->last_reported = (uint64_t)now;
-                return true; // 30s rollup summary
-            }
-            return false; // Suppress duplicate idle keepalive
+        bool expired = tick.tv_sec - entry->last_reported >= 30;
+        if (entry->dst_port == dst_port && entry->protocol == proto &&
+            entry->process_id == pid && strcmp(entry->dst_ip, dst_ip) == 0) {
+            if (!expired) return false;
+            entry->last_reported = tick.tv_sec;
+            return true;
         }
+        if (!slot && expired) slot = entry;
     }
+    /* At capacity replace the hashed slot. A collision can cost an extra
+     * idle sample, but new peers still get a rollup window. */
+    if (!slot) slot = &g_FlowDedup[start];
+    *slot = (FLOW_DEDUP_SLOT){ .dst_port = dst_port, .protocol = proto, .process_id = pid,
+                              .last_reported = tick.tv_sec, .valid = true };
+    snprintf(slot->dst_ip, sizeof(slot->dst_ip), "%s", dst_ip);
     return true;
 }
 

@@ -294,7 +294,19 @@ static void test_credential_file_boundary(void) {
     unlink(linkpath); close(fd); unlink(path);
 }
 
+static void test_idle_rollup_after_churn(void) {
+    const char *peer = "192.0.2.10";
+    for (unsigned i = 1; i <= FLOW_DEDUP_CAP; i++)
+        ShouldReportFlow(peer, 443, IPPROTO_TCP, i, 0, 0);
+    uint32_t pid = FLOW_DEDUP_CAP + 1;
+    check(ShouldReportFlow(peer, 443, IPPROTO_TCP, pid, 0, 0), "new flow suppressed at capacity");
+    check(!ShouldReportFlow(peer, 443, IPPROTO_TCP, pid, 0, 0), "idle rollup stopped at capacity");
+    check(ShouldReportFlow(peer, 443, IPPROTO_TCP, pid, 0, 1), "active transfer suppressed at capacity");
+    memset(g_FlowDedup, 0, sizeof(g_FlowDedup));
+}
+
 int main(void) {
+    test_idle_rollup_after_churn();
     test_credential_file_boundary();
     test_legacy_config();
     test_package_query();
