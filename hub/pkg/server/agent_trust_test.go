@@ -251,6 +251,21 @@ func TestAgentTrustDelivery(t *testing.T) {
 	}
 
 	// Fleet trust view.
+	pinned.ClockChallenge = strings.Repeat("a1", 16)
+	pinned.ClockUnix = time.Now().Unix()
+	if trustBeat(t, srv, "ep-a", pinned)["clock_proof"] != nil {
+		t.Fatal("unexpected signing on an in-sync heartbeat")
+	}
+	pinned.ClockUnix -= 10800
+	var clock response.ClockProof
+	if err := json.Unmarshal(trustBeat(t, srv, "ep-a", pinned)["clock_proof"], &clock); err != nil {
+		t.Fatal(err)
+	}
+	clockSig, err := hex.DecodeString(clock.Signature)
+	if err != nil || !ed25519.Verify(keyOf(t, keys.PolicyKey), clock.Statement(pinned.ClockChallenge), clockSig) ||
+		clock.Unix <= pinned.ClockUnix || ed25519.Verify(keyOf(t, keys.PolicyKey), clock.Statement("another"), clockSig) {
+		t.Fatal("expected current signer time bound to this heartbeat")
+	}
 	freq := httptest.NewRequest(http.MethodGet, "/api/v1/fleet/trust", nil)
 	freq.Header.Set("X-API-Key", "mock_admin_token")
 	w := httptest.NewRecorder()
@@ -260,6 +275,9 @@ func TestAgentTrustDelivery(t *testing.T) {
 	}
 	if strings.Contains(w.Body.String(), keys.ResponseKey) {
 		t.Fatal("fleet trust view carries key material")
+	}
+	if !strings.Contains(w.Body.String(), `"clock_skew_seconds":-`) || strings.Contains(w.Body.String(), pinned.ClockChallenge) {
+		t.Fatal("report the clock difference without exposing a heartbeat challenge")
 	}
 }
 

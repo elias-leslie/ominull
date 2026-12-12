@@ -55,6 +55,16 @@ func (s trustReportSeen) isolationClockAhead() bool {
 	return s.report.IsoSeen > s.at.Unix()+response.GrantClockSkewSeconds
 }
 
+func (s trustReportSeen) clockSkew() int64 {
+	if s.report.ClockUnix > 0 {
+		delta := s.report.ClockUnix - s.at.Unix()
+		if delta > response.GrantClockSkewSeconds || delta < -response.GrantClockSkewSeconds {
+			return delta
+		}
+	}
+	return 0
+}
+
 type agentTrustCache struct {
 	mu        sync.Mutex
 	keys      map[string]*response.TrustKeys
@@ -234,9 +244,11 @@ func (s *Server) addTrustControl(ctx context.Context, resp map[string]interface{
 		return
 	}
 	tenantID := endpointTenant(ep)
+	seen := trustReportSeen{report: *report, at: time.Now()}
+	seen.report.ClockChallenge = ""
 	s.trust.mu.Lock()
 	s.trust.init()
-	s.trust.reports[ep.ID] = trustReportSeen{report: *report, at: time.Now()}
+	s.trust.reports[ep.ID] = seen
 	s.trust.mu.Unlock()
 
 	if report.Keys != "pinned" {
@@ -254,6 +266,11 @@ func (s *Server) addTrustControl(ctx context.Context, resp map[string]interface{
 	// Keep the hub's profile current while a new agent awaits its signed keys.
 	m := s.endpointManifest(ctx, tenantID, ep.ID, profile, false)
 	canVerify := report.PolicyKey || report.Keys == "pinned" || resp["trust"] != nil
+	if canVerify && seen.clockSkew() != 0 && report.ClockChallenge != "" {
+		if proof, err := s.responseAuth.ClockProof(tenantID, report.ClockChallenge); err == nil {
+			resp["clock_proof"] = proof
+		}
+	}
 	if canVerify && m != nil && m.Seq != report.ManifestSeq {
 		resp["capability_manifest"] = m
 	}
@@ -890,6 +907,7 @@ type fleetTrustRow struct {
 	AgentIsolated   *bool                      `json:"agent_isolated,omitempty"`
 	IsolationSource string                     `json:"isolation_source,omitempty"`
 	ClockAhead      bool                       `json:"isolation_clock_ahead,omitempty"`
+	ClockSkew       int64                      `json:"clock_skew_seconds,omitempty"`
 	Disagrees       bool                       `json:"disagrees,omitempty"`
 	Refused         string                     `json:"refused,omitempty"`
 	RefusedAt       int64                      `json:"refused_at,omitempty"`
@@ -968,6 +986,7 @@ func (s *Server) handleFleetTrust(w http.ResponseWriter, r *http.Request) {
 			row.AgentIsolated = &iso
 			row.IsolationSource = rep.IsolationSource
 			row.ClockAhead = seen.isolationClockAhead()
+			row.ClockSkew = seen.clockSkew()
 			row.Disagrees = iso != ep.IsIsolated
 			row.Refused, row.RefusedAt = rep.Refused, rep.RefusedAt
 			row.ReportedAt = seen.at.UTC().Format(time.RFC3339)

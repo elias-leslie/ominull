@@ -15,6 +15,7 @@ type Client interface {
 	SignGrant(ctx context.Context, req *SignGrantRequest) (*response.EndpointGrant, error)
 	Authorize(ctx context.Context, in *AuthorizeInput) (*Authorization, error)
 	TrustKeys(ctx context.Context, tenantID string) (*response.TrustKeys, error)
+	ClockProof(tenantID, challenge string) (*response.ClockProof, error)
 	SignAutoIsolation(ctx context.Context, req *AutoIsolateRequest) (*response.EnforcementGrant, error)
 	EndpointManifest(ctx context.Context, req *ManifestRequest) (*response.CapabilityManifest, error)
 }
@@ -42,6 +43,10 @@ func refusal(err error) error {
 }
 
 type localClient struct{ s *Signer }
+
+func (c localClient) ClockProof(tenantID, challenge string) (*response.ClockProof, error) {
+	return c.s.ClockProof(tenantID, challenge)
+}
 
 // NewClient is the hub's view of a signer.
 func NewClient(s *Signer) Client { return localClient{s} }

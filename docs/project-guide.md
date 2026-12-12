@@ -212,6 +212,10 @@ rotation returns the new secret once, and revocation stops the endpoint.
 - Review the isolation baseline and recovery path. After isolation or release,
   wait for a fresh matching agent report. A saved hub request or an old report
   cannot prove current enforcement. A hub restart clears in-memory trust reports.
+- If **Access and lock** reports a clock difference, check both machines and
+  the upload delay. Events keep their original times and can fall outside a
+  search window. [Clock disagreement](TRUST_FABRIC.md#clock-disagreement)
+  explains how connected agents check isolation and release requests.
 
 For managed Linux hosts that require a monitor-only assignment, the existing
 `scripts/enroll-linux-host.sh` workflow supports `--monitor-only REASON`.

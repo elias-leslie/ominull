@@ -38,6 +38,26 @@ apply only authenticated heartbeat state and report readiness and applied state.
 Linux uses iptables/ip6tables; Windows uses user-mode Windows Filtering
 Platform. Recovery tools clear only Ominull-owned state.
 
+### Clock disagreement
+
+The hub dates a check-in when it arrives. Flows retain their observation
+times. A clock difference can also reflect a delayed upload. Check the
+reported offset against other evidence before attributing it to tampering.
+
+When the reported clock differs by more than the grant tolerance, the signer
+can return its current UTC time signed with the tenant policy key. A connected
+agent checks the signature against its pinned key and a random challenge it
+sent with that heartbeat. It consumes the challenge once and rejects replies
+older than the tolerance using elapsed time. The proof applies only to that
+heartbeat's enforcement decisions. Grant signatures, expiry and replay checks
+still apply. Without a valid proof the agent checks against its local clock.
+TLS still needs a valid certificate. A machine too far out of sync to connect
+needs its clock corrected through another management path.
+
+An initial clock correction can repair an untouched bootstrap timestamp.
+It cannot erase a processed grant or lift containment. The recovery timer
+measures awake time independently.
+
 Removing a product role retires endpoint records instead of deleting durable
 telemetry or audit data. Old feature tables and settings may remain as inert
 legacy rows during schema upgrades. New installations do not recreate removed
@@ -50,7 +70,9 @@ Rules name what an isolated endpoint may still reach. A rule has a scope
 (`provider`, `client` = tenant, `site` = location, `group` = role tag,
 `endpoint`), an `ip`, `cidr` or `fqdn` value, `allow` or `deny`, and optionally
 a port and protocol, a direction, `locked`, `expires_at` and a justification.
-Precedence (`hub/pkg/trustfabric`): the hub and loopback are always reachable,
+The Windows service reserves the hub connection for its own executable.
+Linux reserves it for the service user, normally root. In the policy order
+(`hub/pkg/trustfabric`), the agent's hub connection and loopback stay reachable,
 and so is what the signed baseline names (DHCP, the resolvers, NTP); a locked
 rule cannot be overridden from below (the least specific locked scope wins);
 otherwise the most specific rule wins (scope, then prefix length, then

@@ -49,6 +49,15 @@ test('only a recent agent report can support an isolation claim', () => {
   assert.match(word(), /unconfirmed/i);
 });
 
+test('clock differences name the direction without changing isolation evidence', () => {
+  const {context, ep, report} = fixture();
+  for (const [seconds, direction] of [[10800, /ahead of the hub/], [-10800, /behind the hub/]]) {
+    report.clock_skew_seconds = seconds;
+    assert.match(context.clockWarning(report), direction);
+    assert.equal(context.isolationState(ep).word, 'Isolated');
+  }
+});
+
 test('an accepted release waits for a newer report, and can still disagree', () => {
   const {context, ep, report} = fixture();
   report.reported_at = new Date(Date.now()-5000).toISOString();

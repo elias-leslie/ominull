@@ -36,11 +36,13 @@
 
 #ifdef _WIN32
 #include <aclapi.h>
+#include <bcrypt.h>
 #include <sddl.h>
 #define TRUST_DEFAULT_KEY_DIR   "C:\\ProgramData\\Ominull"
 #define TRUST_DEFAULT_STATE_DIR "C:\\ProgramData\\Ominull"
 #define TRUST_SEP "\\"
 #else
+#include <sys/random.h>
 #define TRUST_DEFAULT_KEY_DIR   "/etc/ominull"
 #define TRUST_DEFAULT_STATE_DIR "/var/lib/ominull"
 #define TRUST_SEP "/"
@@ -524,6 +526,8 @@ typedef struct {
     char state_dir[200];
     bool check_owner;        /* false only in tests that do not run as root/SYSTEM */
     char endpoint_id[64];
+    char clock_challenge[33];
+    uint64_t clock_sent_ms;
     uint8_t keys[TRUST_KEY_COUNT][32];
     bool    have_key[TRUST_KEY_COUNT];
     bool    mismatch[TRUST_KEY_COUNT];
@@ -1725,7 +1729,7 @@ static inline bool Trust_ApplyGrant(TrustContext* t, const ResponseGrant* g, con
 /* Trust_Bootstrap adopts the hub's view once, the first time this version runs
  * on a host that has no state file: an isolation or quarantine that was in
  * force before the upgrade stays in force. From then on only grants move it.
- * The marks come from this host's clock, never from the hub: grants issued
+ * The marks come from local time or a fresh signed clock proof: grants issued
  * before this moment are taken as already reflected in the adopted view, and
  * any later owner grant (a release included) applies on top. */
 static inline void Trust_Bootstrap(TrustContext* t, bool isolated, char allow[][64], int allowCount, char peers[][64], int peerCount,
@@ -1754,11 +1758,48 @@ static inline void Trust_Bootstrap(TrustContext* t, bool isolated, char allow[][
     }
 }
 
+static inline uint64_t Trust_BootMillis(void) {
+#ifdef _WIN32
+    return GetTickCount64();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_BOOTTIME, &ts)) return 0;
+    return (uint64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
+}
+
+/* Only this heartbeat may use the signed instant. It never sets the machine
+ * clock, shifts evidence timestamps or extends an offline recovery timer. */
+static inline int64_t Trust_HeartbeatTime(TrustContext* t, const char* resp, const char* end, int64_t local) {
+    if (!t->clock_challenge[0]) return local;
+    char challenge[33];
+    memcpy(challenge, t->clock_challenge, sizeof(challenge));
+    t->clock_challenge[0] = 0;
+    const char *obj, *oe, *v, *ve;
+    if (!t->have_key[TRUST_KEY_POLICY] || !t->clock_sent_ms ||
+        Trust_BootMillis() - t->clock_sent_ms > TRUST_SKEW_SECONDS * 1000 ||
+        TJ_Member(resp, end, "clock_proof", &obj, &oe) != 1) return local;
+    int64_t at;
+    char hex[129], statement[96];
+    uint8_t sig[64];
+    if (TJ_Member(obj, oe, "unix", &v, &ve) != 1 || !TJ_Int(v, ve, &at) || at <= 0 ||
+        !TJ_MemberPlain(obj, oe, "signature", hex, sizeof(hex)) || strlen(hex) != 128 ||
+        !Response_HexToBytes(hex, sig, sizeof(sig))) return local;
+    int n = snprintf(statement, sizeof(statement), "OMINULL-CLOCK-V1\n%s\n%lld\n", challenge, (long long)at);
+    if (n <= 0 || (size_t)n >= sizeof(statement) ||
+        !Ed25519_Verify(sig, (const uint8_t*)statement, (size_t)n, t->keys[TRUST_KEY_POLICY])) return local;
+    return at;
+}
+
 /* Trust_ProcessHeartbeat pins keys, takes a newer manifest and applies any
  * enforcement grants in the hub's answer. Returns true when the authorized
  * enforcement state changed. */
 static inline bool Trust_ProcessHeartbeat(TrustContext* t, const char* resp, size_t len, int64_t now) {
     if (!resp || !len) return false;
+    const char* end = resp + len;
+    const char *v, *ve;
+    if (TJ_Member(resp, end, "trust", &v, &ve) == 1) Trust_PinKeys(t, v, ve, now);
+    now = Trust_HeartbeatTime(t, resp, end, now);
     /* A fast clock at first boot can put both marks hours ahead after sync.
      * Only an untouched, unrestricted bootstrap has three identical marks
      * and no grant. Never rewind an accepted or refused grant. */
@@ -1769,9 +1810,6 @@ static inline bool Trust_ProcessHeartbeat(TrustContext* t, const char* resp, siz
         s->iso_at = s->iso_seen = s->mesh_seen = now;
         if (!Trust_SaveState(t)) s->iso_at = s->iso_seen = s->mesh_seen = old;
     }
-    const char* end = resp + len;
-    const char *v, *ve;
-    if (TJ_Member(resp, end, "trust", &v, &ve) == 1) Trust_PinKeys(t, v, ve, now);
     if (t->mfloor_dirty && !t->untrusted && Trust_WriteFloors(t, t->mfloor, t->mfloorCount)) t->mfloor_dirty = false;
     if (TJ_Member(resp, end, "capability_manifest", &v, &ve) == 1) {
         if (t->mfloor_dirty) Trust_Refuse(t, now, "the manifest floor could not be made durable; no manifest is taken until it is%s", "");
@@ -2051,7 +2089,16 @@ static inline int Trust_UTCOffsetMinutes(void) {
 
 /* Trust_ReportJSON is what this agent tells the hub about its trust state:
  * no keys, no grant ids, nothing secret. */
-static inline void Trust_ReportJSON(const TrustContext* t, char* out, size_t cap) {
+static inline void Trust_ReportJSON(TrustContext* t, char* out, size_t cap) {
+    uint8_t random[16];
+    t->clock_sent_ms = Trust_BootMillis();
+    t->clock_challenge[0] = 0;
+#ifdef _WIN32
+    if (BCryptGenRandom(NULL, random, sizeof(random), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0)
+#else
+    if (getrandom(random, sizeof(random), 0) == (ssize_t)sizeof(random))
+#endif
+        Response_BytesToHex(random, sizeof(random), t->clock_challenge);
     const char* keys = "pinned";
     for (int i = 0; i < TRUST_KEY_COUNT; i++) if (!t->have_key[i]) keys = "missing";
     for (int i = 0; i < TRUST_KEY_COUNT; i++) if (t->mismatch[i]) keys = "mismatch";
@@ -2066,9 +2113,11 @@ static inline void Trust_ReportJSON(const TrustContext* t, char* out, size_t cap
     refused[j] = '\0';
     snprintf(out, cap,
              "{\"v\":1,\"keys\":\"%s\",\"response_key\":%s,\"auto_isolate_key\":%s,\"policy_key\":%s,"
+             "\"clock_unix\":%lld,\"clock_challenge\":\"%s\","
              "\"manifest_seq\":%lld,\"profile\":\"%s\",\"iso_seen\":%lld,\"mesh_seen\":%lld,"
              "\"isolated\":%s,\"isolation_source\":\"%s\",\"peers\":%d,\"refused\":\"%s\",\"refused_at\":%lld,\"ceiling\":\"%s\",\"utc_offset_minutes\":%d",
              keys, t->have_key[0] ? "true" : "false", t->have_key[1] ? "true" : "false", t->have_key[2] ? "true" : "false",
+             (long long)time(NULL), t->clock_challenge,
              (long long)(t->manifest.have ? t->manifest.seq : 0), t->manifest.have ? t->manifest.profile : "",
              (long long)t->state.iso_seen, (long long)t->state.mesh_seen, Trust_EffectiveIsolated(t) ? "true" : "false",
              t->state.source, npeers, refused, (long long)t->refused_at, t->ceiling, Trust_UTCOffsetMinutes());

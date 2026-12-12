@@ -259,9 +259,21 @@ type EnforcementGrant struct {
 	PayloadB64 string         `json:"payload_b64"`
 }
 
+// ClockProof authenticates the signer's time for one outstanding heartbeat.
+type ClockProof struct {
+	Unix      int64  `json:"unix"`
+	Signature string `json:"signature"`
+}
+
+func (p ClockProof) Statement(challenge string) []byte {
+	return []byte(fmt.Sprintf("OMINULL-CLOCK-V1\n%s\n%d\n", challenge, p.Unix))
+}
+
 // AgentTrustReport is what an agent says about its trust state each beat.
 type AgentTrustReport struct {
 	V               int    `json:"v"`
+	ClockUnix       int64  `json:"clock_unix,omitempty"`
+	ClockChallenge  string `json:"clock_challenge,omitempty"`
 	Keys            string `json:"keys"`
 	ResponseKey     bool   `json:"response_key"`
 	AutoIsolateKey  bool   `json:"auto_isolate_key"`

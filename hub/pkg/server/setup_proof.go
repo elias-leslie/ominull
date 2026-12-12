@@ -81,7 +81,10 @@ func (s *Server) checkSetupTelemetry(ctx context.Context) diagnostics.Result {
 			s.trust.mu.Lock()
 			seen, ok := s.trust.reports[ep.ID]
 			s.trust.mu.Unlock()
-			if ok && !seen.at.Before(since) && seen.isolationClockAhead() {
+			if ok && !seen.at.Before(since) && seen.clockSkew() != 0 {
+				pending = diag("telemetry", title, diagnostics.Fail, "The agent and hub clocks disagree. Traffic may fall outside the selected time range.",
+					pending.Evidence, "Synchronize both clocks, then generate fresh traffic and verify the next report.")
+			} else if ok && !seen.at.Before(since) && seen.isolationClockAhead() {
 				pending = diag("telemetry", title, diagnostics.Fail, "The agent reported an isolation timestamp ahead of the hub. Traffic may also be dated in the future.",
 					pending.Evidence, "Synchronize both clocks, then generate fresh traffic and verify the next report.")
 			}

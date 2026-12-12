@@ -2107,6 +2107,12 @@
     } } });
   }
 
+  function clockWarning(t) {
+    var delta = t.clock_skew_seconds;
+    return "The agent reported a time " + Math.abs(delta).toLocaleString() + " seconds " +
+      (delta > 0 ? "ahead of" : "behind") + " the hub. Check clock sync and delivery delay. Events keep their original times.";
+  }
+
   function isolationEvidence(ep) {
     var status = isolationState(ep);
     var t = lockRow(ep.id);
@@ -2130,7 +2136,8 @@
     }
     if (pending && !status.stale && !status.offline) detail += " Waiting for a newer agent report.";
     if (ep.monitor_only) detail += " Monitor only. The hub refuses isolation.";
-    if (t && t.isolation_clock_ahead) detail += " The agent reported an isolation timestamp ahead of the hub. Synchronize both clocks and check the next report before relying on isolation or release.";
+    if (t && t.clock_skew_seconds) detail += " " + clockWarning(t);
+    else if (t && t.isolation_clock_ahead) detail += " The agent reported an isolation timestamp ahead of the hub. Synchronize both clocks and check the next report before relying on isolation or release.";
     if (t && t.refused && (pending || t.disagrees)) detail += " Last agent refusal" + (t.refused_at ? " at " + stampText(new Date(t.refused_at * 1000)) : "") + " · " + t.refused;
     var readiness = status.readiness;
     return h("div", { cls: "isolation-evidence", role: "status" },
@@ -10280,6 +10287,7 @@
         fact("Scripts", h("span", {}, t.host_authority ? chip("info", "Host-locked") : null, t.host_authority ? " " : "", lockScriptsText(t))),
         allow.length ? fact("Always allowed", allow.length + (allow.length === 1 ? " package is" : " packages are") + " allowed to run on this machine: " + allow.map(function (a) { return a.name; }).join(", ") + ".") : [],
         fact("Last refusal", t.refused ? h("span", {}, t.refused, refusedAt ? h("span", { cls: "dim-2", text: " · " + ago(refusedAt) + " ago" }) : null) : "Nothing refused that it remembers."),
+        t.clock_skew_seconds ? fact("Clock difference", clockWarning(t)) : [],
         fact("Permission profile", profileControls(asset, t)),
         t.reported_at ? fact("Reported", stamp(parseTime(t.reported_at))) : []);
     }

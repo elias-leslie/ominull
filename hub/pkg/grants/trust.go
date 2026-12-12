@@ -294,6 +294,22 @@ func (a *Signer) TrustKeys(tenantID string) (*response.TrustKeys, error) {
 	return k, nil
 }
 
+func (a *Signer) ClockProof(tenantID, challenge string) (*response.ClockProof, error) {
+	if len(challenge) != 32 {
+		return nil, errors.New("invalid clock challenge length")
+	}
+	if _, err := hex.DecodeString(challenge); err != nil {
+		return nil, err
+	}
+	key, _, err := a.slotKey(tenantID, keySlotPolicy)
+	if err != nil {
+		return nil, err
+	}
+	proof := &response.ClockProof{Unix: time.Now().Unix()}
+	proof.Signature = hex.EncodeToString(ed25519.Sign(key, proof.Statement(challenge)))
+	return proof, nil
+}
+
 // AutoIsolateRequest is the detector asking to contain one host.
 type AutoIsolateRequest struct {
 	TenantID   string `json:"tenant_id"`

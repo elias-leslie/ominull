@@ -188,6 +188,29 @@ static void test_ip(void) {
     expect("172.32 is public", Trust_PublicAddress("172.32.0.1"));
 }
 
+static void test_clock_proof(int64_t now) {
+    make_dir();
+    init();
+    beat(FX_T0 - 3600, offer(0, FX_KEYS_JSON, FX_TB_SIG), FX_M_RESPOND_1, NULL, 0);
+    Trust_Bootstrap(&T, false, NULL, 0, NULL, 0, NULL, 0, FX_T0 - 3600);
+    char report[1024];
+    Trust_ReportJSON(&T, report, sizeof(report));
+    expect("fresh clock challenge", strlen(T.clock_challenge) == 32 && strstr(report, T.clock_challenge));
+    const char* answer = "{\"clock_proof\":" FX_CLOCK_PROOF ",\"enforcement_grants\":[" FX_G_ISO "]}";
+    const char* end = answer + strlen(answer);
+    int64_t fast = now + 10800;
+    expect("another heartbeat's proof cannot set the time", Trust_HeartbeatTime(&T, answer, end, fast) == fast);
+    strcpy(T.clock_challenge, FX_CLOCK_CHALLENGE);
+    T.clock_sent_ms = Trust_BootMillis() - 61000;
+    expect("delayed clock reply refused", Trust_HeartbeatTime(&T, answer, end, fast) == fast);
+    strcpy(T.clock_challenge, FX_CLOCK_CHALLENGE);
+    T.clock_sent_ms = Trust_BootMillis();
+    Trust_ProcessHeartbeat(&T, answer, strlen(answer), fast);
+    expect("signed time lets a fast host accept current isolation", T.state.isolated);
+    expect("proof consumed once", Trust_HeartbeatTime(&T, answer, end, fast) == fast);
+    remove_dir();
+}
+
 static void test_bootstrap_clock(int64_t now) {
     make_dir();
     init();
@@ -767,6 +790,7 @@ int main(void) {
     int64_t now = FX_T0 + 100;
     test_versions();
     test_ip();
+    test_clock_proof(now);
     test_bootstrap_clock(now);
     make_dir();
     test_pinning_and_bootstrap(now);
