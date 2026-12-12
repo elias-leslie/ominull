@@ -62,34 +62,47 @@ echo OMINULL_DONE
 	t.Chdir(dir)
 	t.Setenv("COMPUTERNAME", "Node")
 	t.Setenv("TERM", "dumb")
-	if pwsh := os.Getenv("OMINULL_PWSH"); pwsh != "" {
-		t.Setenv("FAKE_PWSH", pwsh)
-	} else if pwsh, err := exec.LookPath("pwsh"); err == nil {
-		t.Setenv("FAKE_PWSH", pwsh)
+}
+
+type pushCase struct {
+	mode, platform, wantErr string
+	posts, deletes          int32
+}
+
+const fixtureProfileID = "enr_0123456789abcdef0123456789abcdef"
+
+func TestWindowsPushService(t *testing.T) {
+	pwsh := os.Getenv("OMINULL_PWSH")
+	if pwsh == "" {
+		var err error
+		if pwsh, err = exec.LookPath("pwsh"); err != nil {
+			t.Skip("requires pwsh to simulate Windows redirected stdin")
+		}
 	}
+	t.Setenv("FAKE_PWSH", pwsh)
+	checkPush(t, []pushCase{
+		{"service-ok", "windows", "", 1, 0}, {"service-failure", "windows", "revoked", 1, 1},
+	})
 }
 
 func TestEnrolPush(t *testing.T) {
-	const id = "enr_0123456789abcdef0123456789abcdef"
-	const code = "one_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	for _, tc := range []struct {
-		mode, platform, wantErr string
-		posts, deletes          int32
-	}{
+	checkPush(t, []pushCase{
 		{"ok", "linux", "", 1, 0}, {"ok", "windows", "", 1, 0},
-		{"service-ok", "windows", "", 1, 0}, {"service-failure", "windows", "revoked", 1, 1},
 		{"service-ok", "linux", "", 1, 0}, {"service-failure", "linux", "revoked", 1, 1},
 		{"exists", "linux", "identity", 0, 0}, {"refused", "windows", "SSH", 0, 0},
 		{"collision", "windows", "already", 0, 0}, {"failed", "linux", "revoked", 1, 1},
 		{"dropped", "windows", "revoked", 1, 1}, {"invalid", "linux", "revoked", 1, 1},
-		{"insecure", "windows", "revoked", 1, 1}, {"cleanup", "linux", id, 1, 1},
+		{"insecure", "windows", "revoked", 1, 1}, {"cleanup", "linux", fixtureProfileID, 1, 1},
 		{"redirect", "linux", "invitation", 1, 0}, {"error", "windows", "invitation", 1, 0},
-	} {
+	})
+}
+
+func checkPush(t *testing.T, cases []pushCase) {
+	const id = fixtureProfileID
+	const code = "one_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for _, tc := range cases {
 		t.Run(tc.mode+"-"+tc.platform, func(t *testing.T) {
 			fakePushSSH(t, tc.mode)
-			if strings.HasPrefix(tc.mode, "service-") && tc.platform == "windows" && os.Getenv("FAKE_PWSH") == "" {
-				t.Skip("requires pwsh to simulate Windows redirected stdin")
-			}
 			var posts, deletes atomic.Int32
 			tenant, site, role := "default", "site", "server"
 			args := []string{"push", "--platform", tc.platform}
