@@ -2561,7 +2561,7 @@ func (s *Store) analyticsSummaryUncached(tenantID string) (*AnalyticsSummary, er
 	timelineQuery := `SELECT CAST(strftime('%s', substr(timestamp, 1, 19)) AS INTEGER) / ? AS bucket,
 		SUM(bytes_in), SUM(bytes_out), SUM(CASE WHEN action='BLOCK' THEN samples ELSE 0 END)
 		FROM flows JOIN flow_shapes ON flow_shapes.id = flows.shape_ref WHERE timestamp >= ?`
-	timelineArgs := []interface{}{bucketMinutes * 60, windowStart}
+	timelineArgs := []interface{}{bucketMinutes * 60, flowTimeBound(windowStart)}
 	if tenantID != "" {
 		timelineQuery += " AND endpoint_ref IN (SELECT id FROM flow_endpoints WHERE tenant_id = ?)"
 		timelineArgs = append(timelineArgs, tenantID)
@@ -2739,7 +2739,7 @@ func (s *Store) diurnalProfilesLocked(tenantID string) (map[int]int64, map[int]i
 		out := make(map[int]int64)
 		query := `SELECT CAST(substr(timestamp, 12, 2) AS INTEGER) AS hr, SUM(samples)
 			FROM flows WHERE timestamp >= ? AND timestamp < ?`
-		args := []interface{}{from.UTC(), to.UTC()}
+		args := []interface{}{flowTimeBound(from), flowTimeBound(to)}
 		if tenantID != "" {
 			query += " AND endpoint_ref IN (SELECT id FROM flow_endpoints WHERE tenant_id = ?)"
 			args = append(args, tenantID)
@@ -3050,7 +3050,7 @@ func (s *Store) topologyGraphBetween(cutoff, to time.Time, timeWindow time.Durat
  GROUP BY src_ip,dst_ip,protocol,dst_port,action,endpoint_id,process_path,COALESCE(NULLIF(sni,''),domain,''),
  CASE WHEN sni<>'' THEN 'TLS SNI' WHEN domain<>'' THEN 'reported domain' ELSE '' END ORDER BY MAX(timestamp) DESC`
 	}
-	rows, err := s.db.Query(query, cutoff, to)
+	rows, err := s.db.Query(query, flowTimeBound(cutoff), to.UTC())
 	if err != nil {
 		return data, err
 	}

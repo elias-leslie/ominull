@@ -167,8 +167,8 @@ func ResolveTrafficWindow(filter TrafficFilter) (time.Time, time.Time, string, t
 	bucketDur := 1 * time.Minute
 
 	if !filter.From.IsZero() && !filter.To.IsZero() && filter.To.After(filter.From) {
-		start = filter.From
-		end = filter.To
+		start = filter.From.UTC()
+		end = filter.To.UTC()
 	} else {
 		switch strings.ToLower(filter.Range) {
 		case "15m":
@@ -224,13 +224,21 @@ func ResolveTrafficWindow(filter TrafficFilter) (time.Time, time.Time, string, t
 	return start, end, bucketStr, bucketDur
 }
 
+// For >= and <, match the compact UTC timestamp at an exact second.
+// A bound with the driver's zone suffix sorts after that row. Keep any
+// fraction so a start just past the second still excludes it. Inclusive
+// ends retain the suffix to include rows written through the events view.
+func flowTimeBound(t time.Time) string {
+	return t.UTC().Format(flowTimeLayout + ".999999999")
+}
+
 func buildTrafficWhere(filter TrafficFilter, start, end time.Time) (string, []interface{}, map[string]interface{}) {
 	var where []string
 	var args []interface{}
 	active := make(map[string]interface{})
 
 	where = append(where, "timestamp >= ? AND timestamp <= ?")
-	args = append(args, start, end)
+	args = append(args, flowTimeBound(start), end)
 	active["window_start"] = start
 	active["window_end"] = end
 
@@ -348,7 +356,7 @@ func (f TrafficFilter) CacheKey() string {
 	return fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s|%d|%d|%s|%s|%t|%s|%s|%s|%s|%s",
 		f.TenantID, f.Range, f.EndpointID, f.SrcIP, f.DstIP, f.Process, f.Domain,
 		f.Country, f.Protocol, f.Port, f.Direction, f.Action, f.MeasuredOnly,
-		f.From.Format(time.RFC3339), f.To.Format(time.RFC3339),
+		f.From.Format(time.RFC3339Nano), f.To.Format(time.RFC3339Nano),
 		f.ExecutableSHA256, f.UserIdentity, f.AttributionStatus)
 }
 

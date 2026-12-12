@@ -3,6 +3,7 @@ package storage
 import (
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -385,5 +386,96 @@ func TestTrafficFlowListReadsEveryColumn(t *testing.T) {
 	}
 	if len(other.Flows) != 0 {
 		t.Errorf("another tenant sees %d flows", len(other.Flows))
+	}
+}
+
+// The first two in-window samples share the exact-start minute row. Dropping
+// that row loses both samples. The rows either side must stay out.
+func TestTrafficWindowBoundaries(t *testing.T) {
+	s := newTestStore(t)
+	start := time.Date(2026, 1, 2, 12, 0, 0, 0, time.UTC)
+	end := start.Add(time.Minute)
+	after := servedSample(end.Add(time.Second), 50004)
+	after.SrcPort = 8443 // separate row in the same minute as the end
+	if err := s.InsertTelemetryBatch([]Event{
+		servedSample(start.Add(-time.Second), 50000),
+		servedSample(start, 50001), servedSample(start.Add(30*time.Second), 50002),
+		servedSample(end, 50003), after,
+	}, "web", "office"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Use the same store to exercise the overview and conversation caches.
+	for _, tc := range []struct {
+		from          time.Time
+		samples, rows int64
+	}{
+		{start, 3, 2},
+		{start.Add(time.Nanosecond), 1, 1},
+		{start.In(time.FixedZone("offset", -5*3600)), 3, 2},
+	} {
+		f := TrafficFilter{TenantID: "default", From: tc.from, To: end}
+		o, err := s.QueryTrafficOverview(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.TotalFlows != tc.samples || o.Totals.BytesIn != 100*tc.samples {
+			t.Errorf("from %v overview=%+v, want %d samples", tc.from, o.Totals, tc.samples)
+		}
+		c, err := s.QueryTrafficConversations(f, ConversationQuery{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if c.MatchingFlows != tc.samples || c.MatchingBytesIn != 100*tc.samples {
+			t.Errorf("from %v conversations=%d, want %d samples", tc.from, c.MatchingFlows, tc.samples)
+		}
+		page, err := s.QueryTrafficFlows(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != tc.rows || int64(len(page.Flows)) != tc.rows {
+			t.Errorf("from %v page has %d of %d rows, want %d", tc.from, len(page.Flows), page.Total, tc.rows)
+		} else if !page.Flows[0].Timestamp.Equal(end) || (tc.rows == 2 && !page.Flows[1].Timestamp.Equal(start)) {
+			t.Errorf("from %v page includes a row outside the window", tc.from)
+		}
+		var evidence []TopologyConversation
+		for _, dest := range []*[]TopologyConversation{nil, &evidence} {
+			g, err := s.topologyGraphBetween(tc.from, end, end.Sub(tc.from), dest)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if g.Metrics.TotalFlowCount != tc.samples {
+				t.Errorf("from %v topology (workspace=%t)=%d, want %d samples", tc.from, dest != nil, g.Metrics.TotalFlowCount, tc.samples)
+			}
+		}
+	}
+}
+
+func TestTrafficWindowIndexRange(t *testing.T) {
+	s := newTestStore(t)
+	start := time.Now().UTC().Truncate(time.Minute)
+	for endpoint, index := range map[string]string{"": "idx_flows_time", "e1": "idx_flows_endpoint_time"} {
+		where, args, _ := buildTrafficWhere(TrafficFilter{TenantID: "default", EndpointID: endpoint}, start, start.Add(time.Hour))
+		rows, err := s.db.Query("EXPLAIN QUERY PLAN SELECT SUM(samples) FROM events"+where, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		rows.Close()
+		details := strings.Join(plan, "\n")
+		if !strings.Contains(details, index) || !strings.Contains(details, "timestamp>? AND timestamp<?") {
+			t.Errorf("expected a bounded seek on %s, got %s", index, details)
+		}
 	}
 }
