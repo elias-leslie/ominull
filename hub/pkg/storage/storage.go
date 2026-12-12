@@ -1024,18 +1024,6 @@ func (s *Store) UpsertEndpoint(ep Endpoint) error {
 	if ep.RoleTag == "" {
 		ep.RoleTag = "workstation"
 	}
-	// A per-OS software list is a reasonable default for a host that reports
-	// none. A per-OS *MAC* is not: asset identity keys on the hardware
-	// address, so handing every Windows endpoint the same fabricated MAC
-	// collapses the whole fleet onto one asset row. An unknown MAC stays
-	// empty and identity falls back to address plus subnet.
-	if ep.InstalledSoftware == "" {
-		if strings.Contains(strings.ToLower(ep.OS), "windows") {
-			ep.InstalledSoftware = "Ominull Windows user-mode WFP agent, PowerShell, Windows Defender, OpenSSH"
-		} else if strings.Contains(strings.ToLower(ep.OS), "linux") || strings.Contains(strings.ToLower(ep.OS), "ubuntu") {
-			ep.InstalledSoftware = "Ominull Linux socket agent, OpenSSH, systemd"
-		}
-	}
 
 	query := `
 	INSERT INTO endpoints (id, tenant_id, location_id, location_name, hostname, os, ip, mac, role_tag, installed_software, driver_version, update_capability, install_type, package_identifier, registered_package_version, provenance_status, status, is_isolated, last_seen_at, created_at, evidence_signing_key, collector_health, response_capabilities)
@@ -1060,15 +1048,22 @@ func (s *Store) UpsertEndpoint(ep Endpoint) error {
 		response_capabilities=CASE WHEN excluded.response_capabilities != '' THEN excluded.response_capabilities WHEN excluded.driver_version != COALESCE(endpoints.driver_version, '') THEN '' ELSE endpoints.response_capabilities END,
 		status=excluded.status,
 		last_seen_at=excluded.last_seen_at
+	WHERE endpoints.tenant_id = excluded.tenant_id
 	`
-	if _, err := s.db.Exec(
+	result, err := s.db.Exec(
 		query,
 		ep.ID, ep.TenantID, ep.LocationID, ep.LocationName, ep.Hostname, ep.OS, ep.IP, ep.MAC,
 		ep.RoleTag, ep.InstalledSoftware, ep.DriverVersion, ep.UpdateCapability,
 		ep.InstallType, ep.PackageIdentifier, ep.RegisteredPackageVersion, ep.ProvenanceStatus,
 		ep.Status, ep.IsIsolated, ep.LastSeenAt, ep.CreatedAt, ep.EvidenceSigningKey, ep.CollectorHealth, ep.ResponseCapabilities,
-	); err != nil {
+	)
+	if err != nil {
 		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n != 1 {
+		return errors.New("endpoint id belongs to another client")
 	}
 
 	// Project the check-in onto the asset graph. An agent arriving on a host
@@ -1585,8 +1580,8 @@ func (s *Store) GetEndpoint(id string) (*Endpoint, error) {
 	var ep Endpoint
 	var isoInt int
 	err := s.db.QueryRow(
-		"SELECT id, tenant_id, location_id, location_name, hostname, os, ip, mac, role_tag, installed_software, driver_version, update_capability, COALESCE(install_type, ''), COALESCE(package_identifier, ''), COALESCE(registered_package_version, ''), COALESCE(provenance_status, 'unknown'), status, COALESCE(cert_cn, ''), is_isolated, last_seen_at, created_at, COALESCE(evidence_signing_key, ''), COALESCE(collector_health, '[]'), COALESCE(presence, 'always_on'), COALESCE(response_capabilities, ''), "+endpointProfileColumns+" FROM endpoints WHERE id = ? OR hostname = ?",
-		id, id,
+		"SELECT id, tenant_id, location_id, location_name, hostname, os, ip, mac, role_tag, installed_software, driver_version, update_capability, COALESCE(install_type, ''), COALESCE(package_identifier, ''), COALESCE(registered_package_version, ''), COALESCE(provenance_status, 'unknown'), status, COALESCE(cert_cn, ''), is_isolated, last_seen_at, created_at, COALESCE(evidence_signing_key, ''), COALESCE(collector_health, '[]'), COALESCE(presence, 'always_on'), COALESCE(response_capabilities, ''), "+endpointProfileColumns+" FROM endpoints WHERE id = ? OR hostname = ? ORDER BY id = ? DESC LIMIT 1",
+		id, id, id,
 	).Scan(
 		&ep.ID, &ep.TenantID, &ep.LocationID, &ep.LocationName, &ep.Hostname, &ep.OS, &ep.IP, &ep.MAC,
 		&ep.RoleTag, &ep.InstalledSoftware, &ep.DriverVersion, &ep.UpdateCapability,
