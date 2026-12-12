@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"ominull/hub/pkg/diagnostics"
-	"ominull/hub/pkg/netaddr"
 )
 
 // An enrollment sets LastSeenAt, and an empty heartbeat refreshes it. Neither
@@ -55,23 +54,20 @@ func (s *Server) checkSetupTelemetry(ctx context.Context) diagnostics.Result {
 		if proof == "verified" {
 			identity = "Verified client certificate"
 		}
-		events, err := s.store.QueryEvents(ep.TenantID, ep.ID, 1)
+		observed, err := s.store.RecentPeerObservation(ctx, ep.TenantID, ep.ID, since, now, feedOnlineWindow)
+		if ctx.Err() != nil {
+			return failed("The traffic check timed out.", "Run the checks again.")
+		}
 		if err != nil {
 			return failed("Could not read stored traffic.", "Check the hub database and run the checks again.")
 		}
 		pending = failed("A native agent has checked in. No recent connection with a peer address was found.", "Open a website on that machine, then run the checks again. If traffic stays empty, check the agent’s collectors.")
 		pending.Evidence = ep.ID + " · " + identity
-		if len(events) == 0 {
-			continue
-		}
-		ev := events[0]
-		// The flow store records timestamps at whole-second precision.
-		peer, err := netaddr.Parse(ev.DstIP)
-		if err != nil || peer.IsUnspecified() || ev.Timestamp.Before(since.Truncate(time.Second)) || ev.Timestamp.After(now) || now.Sub(ev.Timestamp) >= feedOnlineWindow {
+		if observed.IsZero() {
 			continue
 		}
 		return diag("telemetry", title, diagnostics.Pass, "The hub stored a recent connection from a reporting native agent.",
-			fmt.Sprintf("%s · %s · %s", pending.Evidence, ep.InstallType, ev.Timestamp.UTC().Format(time.RFC3339)), "")
+			fmt.Sprintf("%s · %s · %s", pending.Evidence, ep.InstallType, observed.Format(time.RFC3339)), "")
 	}
 	return pending
 }
