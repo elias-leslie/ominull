@@ -68,6 +68,8 @@ msiinfo export "${MSI}" ServiceControl > "${msi_tables}/ServiceControl.idt"
 msiinfo export "${MSI}" CustomAction > "${msi_tables}/CustomAction.idt"
 msiinfo export "${MSI}" InstallExecuteSequence > "${msi_tables}/InstallExecuteSequence.idt"
 msiinfo export "${MSI}" Registry > "${msi_tables}/Registry.idt"
+msiinfo export "${MSI}" Property | grep -E $'^REINSTALLMODE\tamus\r?$' >/dev/null
+msiinfo export "${MSI}" MsiFileHash | grep $'^AgentExe\t' >/dev/null
 grep -q 'ominulld' "${msi_tables}/ServiceInstall.idt"
 grep -q 'ominulld' "${msi_tables}/ServiceControl.idt"
 if grep -q $'ominulld\t163\t' "${msi_tables}/ServiceControl.idt"; then

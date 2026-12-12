@@ -4,6 +4,8 @@
            Manufacturer="Ominull Project" UpgradeCode="{A7CFC41E-3A9C-4B5B-9DF6-0A9E2BF05D1D}">
     <Package InstallerVersion="500" Compressed="yes" InstallScope="perMachine" />
     <MajorUpgrade DowngradeErrorMessage="A newer Ominull Agent is already installed." />
+    <!-- These are program files. Preserve the identity in ProgramData, never a stale executable. -->
+    <Property Id="REINSTALLMODE" Value="amus" />
     <MediaTemplate EmbedCab="yes" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">

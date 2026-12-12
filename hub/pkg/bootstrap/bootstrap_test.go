@@ -29,6 +29,12 @@ func TestGeneratedBashSelectsPinnedOrSystemTrust(t *testing.T) {
 
 func TestGeneratedPowerShellSelectsPinnedOrSystemTrust(t *testing.T) {
 	script := GeneratePowerShell(Options{HubURL: "https://hub.example.invalid", UseSystemCA: true})
+	install := strings.Index(script, "Start-Process msiexec.exe")
+	verify := strings.Index(script, "FileHash($agent, 0)")
+	redeem := strings.Index(script, "/api/v1/enrollment/redeem")
+	if install < 0 || verify <= install || redeem <= verify {
+		t.Fatal("check the installed agent against the signed MSI before spending the invitation")
+	}
 	for _, marker := range []string{"$UseSystemCA = $true", "curl.exe @CurlTLS", "pin_hub_ca=$PinHubCA", "ca_source=$caSource"} {
 		if !strings.Contains(script, marker) {
 			t.Fatalf("generated PowerShell script lacks %q", marker)

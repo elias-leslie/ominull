@@ -326,6 +326,27 @@ __PUBLIC_KEY__'@
     $install = Start-Process msiexec.exe -ArgumentList @('/i', ('"' + $msi + '"'), '/qn', '/norestart', 'REBOOT=ReallySuppress') -Wait -PassThru
     if ($install.ExitCode -ne 0 -and $install.ExitCode -ne 3010) { throw "MSI failed with exit code $($install.ExitCode)" }
 
+    # Windows Installer can report success while retaining an older local file.
+    $agent = Join-Path $env:ProgramFiles "Ominull\ominulld.exe"
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $db = $installer.OpenDatabase($msi, 0)
+    $view = $expectedFile = $null
+    try {
+        $view = $db.OpenView("SELECT HashPart1, HashPart2, HashPart3, HashPart4 FROM MsiFileHash WHERE File_ = 'AgentExe'")
+        $view.Execute()
+        $expectedFile = $view.Fetch()
+        $actualFile = $installer.FileHash($agent, 0)
+        foreach ($i in 1..4) {
+            if (!$expectedFile -or $actualFile.IntegerData($i) -ne $expectedFile.IntegerData($i)) {
+                throw "The installed agent differs from the signed package. Repair the install before enrollment."
+            }
+        }
+    } finally {
+        foreach ($item in @($expectedFile, $view, $db)) {
+            if ($item) { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($item) }
+        }
+    }
+
     $form = "code=$([uri]::EscapeDataString($EnrollmentCode))&platform=windows&hostname=$([uri]::EscapeDataString($env:COMPUTERNAME))"
     $response = $form | curl.exe @CurlTLS -fsS --max-time 30 -H "Content-Type: application/x-www-form-urlencoded" --data-binary '@-' "$HubURL/api/v1/enrollment/redeem"
     if ($LASTEXITCODE -ne 0) { throw "Enrollment failed. Check the invitation and the agent URL." }
@@ -344,7 +365,6 @@ ca_source=$caSource
 pin_hub_ca=$PinHubCA
 client_pfx_source=$pfx
 "@
-    $agent = Join-Path $env:ProgramFiles "Ominull\ominulld.exe"
     $config | & $agent --configure-stdin
     if ($LASTEXITCODE -ne 0) { throw "agent configuration failed with exit code $LASTEXITCODE" }
     if ((Get-Service -Name ominulld).Status -eq 'Running') {
