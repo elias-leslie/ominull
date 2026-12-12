@@ -154,17 +154,16 @@ int main(void) {
             assert(memcmp(seen_v6[i].addr, want6, 16) == 0);
         }
     }
-    /* A followed hub address is this program's alone and below the blocks; the old
-     * hole stays as it was. */
+    /* Both addresses are program-specific. Only the configured one outranks a peer block. */
     {
         OMINULL_HUB_TARGETS hub = {.count = 2, .port = 9443, .addresses = {"203.0.113.1", "203.0.113.2"}};
-        seen_app = 0;
+        seen_app = seen_plain_hub_weight = 0;
         assert(Wfp_ApplyState(&hub, 1, NULL, 0, NULL, 0, NULL, 0, 0) == 0);
-        assert(seen_app == 0 && seen_plain_hub_weight == OMINULL_WEIGHT_PERMIT_HUB);
+        assert(seen_app == 4 && seen_app_weight == OMINULL_WEIGHT_PERMIT_HUB && !seen_plain_hub_weight);
+        seen_app = 0;
         hub.agent_only[1] = true;
         assert(Wfp_ApplyState(&hub, 1, NULL, 0, NULL, 0, NULL, 0, 0) == 0);
-        assert(seen_app == 2 && seen_app_weight == OMINULL_WEIGHT_PERMIT_ALLOW);
-        assert(seen_plain_hub_weight == OMINULL_WEIGHT_PERMIT_HUB);
+        assert(seen_app == 4 && seen_app_weight == OMINULL_WEIGHT_PERMIT_ALLOW && !seen_plain_hub_weight);
         assert(OMINULL_WEIGHT_PERMIT_ALLOW < OMINULL_WEIGHT_BLOCK_PEER);
     }
     return 0;

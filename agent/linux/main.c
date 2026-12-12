@@ -1704,6 +1704,23 @@ static void NotePermit(int rc) {
     if (!FwSaysAbsent(rc)) g_PermitsRetry = true;
 }
 
+static bool HubPermits(const char *tool, bool v6, const OMINULL_HUB_TARGETS *hub, bool followed) {
+    if (!hub || !hub->port) return true;
+    char port[6], uid[16];
+    snprintf(port, sizeof(port), "%u", hub->port);
+    snprintf(uid, sizeof(uid), "%u", (unsigned)geteuid());
+    for (size_t i = 0; i < hub->count; i++) {
+        const char *address = hub->addresses[i];
+        if (hub->agent_only[i] != followed || (strchr(address, ':') != NULL) != v6) continue;
+        const char *in[] = {tool, "-A", OMINULL_NEXT_IN, "-s", address,
+            "-p", "tcp", "--sport", port, "!", "--syn", "-j", "RETURN", NULL};
+        const char *out[] = {tool, "-A", OMINULL_NEXT_OUT, "-d", address,
+            "-p", "tcp", "--dport", port, "-m", "owner", "--uid-owner", uid, "-j", "RETURN", NULL};
+        if (RunFw(in) != 0 || RunFw(out) != 0) return false;
+    }
+    return true;
+}
+
 /* EnforcementBuild writes this host's whole enforcement state into one ordered
  * chain per direction, for one address family, and hooks them in front of INPUT
  * and OUTPUT.
@@ -1755,21 +1772,7 @@ static bool EnforcementBuild(const char* tool, bool isolated, const OMINULL_HUB_
     /* What the swap cannot go ahead without: the way back to the hub, loopback,
      * DHCP, every block and, when isolating, the default deny. Any other permit
      * that fails only closes more, so containment goes ahead and it is reported. */
-    bool whole = true;
-
-    /* 1. Complete A/AAAA pinholes, ahead of peer blocks, TCP port only. */
-    if (hub && hub->port) {
-        char port[6]; snprintf(port, sizeof(port), "%u", hub->port);
-        for (size_t i = 0; i < hub->count; i++) {
-            const char *address = hub->addresses[i];
-            if (hub->agent_only[i] || (strchr(address, ':') != NULL) != v6) continue;
-            const char *hubIn[] = {tool, "-A", OMINULL_NEXT_IN, "-s", address,
-                "-p", "tcp", "--sport", port, "-j", "RETURN", NULL};
-            const char *hubOut[] = {tool, "-A", OMINULL_NEXT_OUT, "-d", address,
-                "-p", "tcp", "--dport", port, "-j", "RETURN", NULL};
-            if (RunFw(hubIn) != 0 || RunFw(hubOut) != 0) whole = false;
-        }
-    }
+    bool whole = HubPermits(tool, v6, hub, false);
 
     /* 2. Loopback. */
     const char* loIn[]  = { tool, "-A", OMINULL_NEXT_IN,  "-i", "lo", "-j", "RETURN", NULL };
@@ -1815,21 +1818,8 @@ static bool EnforcementBuild(const char* tool, bool isolated, const OMINULL_HUB_
     }
 
     if (isolated) {
-        /* A hub address followed on a lookup alone (FollowHubAddress), below the blocks
-         * so a lying answer can't name a quarantined address: programs running as this
-         * agent's user may call it, and nothing there may open a connection here. */
-        for (size_t i = 0; hub && hub->port && i < hub->count; i++) {
-            const char *address = hub->addresses[i];
-            if (!hub->agent_only[i] || (strchr(address, ':') != NULL) != v6) continue;
-            char port[6], uid[16];
-            snprintf(port, sizeof(port), "%u", hub->port);
-            snprintf(uid, sizeof(uid), "%u", (unsigned)geteuid());
-            const char *followedIn[] = {tool, "-A", OMINULL_NEXT_IN, "-s", address,
-                "-p", "tcp", "--sport", port, "!", "--syn", "-j", "RETURN", NULL};
-            const char *followedOut[] = {tool, "-A", OMINULL_NEXT_OUT, "-d", address,
-                "-p", "tcp", "--dport", port, "-m", "owner", "--uid-owner", uid, "-j", "RETURN", NULL};
-            if (RunFw(followedIn) != 0 || RunFw(followedOut) != 0) whole = false;
-        }
+        /* Addresses learned during isolation must not override a peer block. */
+        if (!HubPermits(tool, v6, hub, true)) whole = false;
 
         /* Errors about existing flows: path-MTU feedback comes from routers on no
          * allow list, and an allowed connection through a smaller link stalls without

@@ -252,11 +252,12 @@ static void FollowsAMovedHub(const char *path) {
     ResetCommands(path);
     FollowHubAddress(&config);
     const char *data = ReadCommands(path);
-    /* The new address is the agent's alone; the old hole stays as it was. */
+    /* Both the original and followed addresses are limited to the service user. */
     assert(strstr(data, "-d 198.51.100.9 -p tcp --dport 443 -m owner --uid-owner "));
     assert(strstr(data, "-s 198.51.100.9 -p tcp --sport 443 ! --syn -j RETURN"));
     assert(!strstr(data, "-d 198.51.100.9 -p tcp --dport 443 -j RETURN"));
-    assert(strstr(data, "-d 198.51.100.8 -p tcp --dport 443 -j RETURN"));
+    assert(strstr(data, "-d 198.51.100.8 -p tcp --dport 443 -m owner --uid-owner "));
+    assert(strstr(data, "-s 198.51.100.8 -p tcp --sport 443 ! --syn -j RETURN"));
     assert(strstr(data, "-d 203.0.113.77 -j DROP") && strstr(data, "-d 198.51.100.5 -j RETURN"));
     assert(strstr(data, "-d 203.0.113.88 -j DROP") && strstr(data, "-d 198.51.100.53 "));
     assert(strstr(data, "-A OMINULL_ISO_OUT_N -j DROP"));

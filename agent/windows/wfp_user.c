@@ -425,9 +425,9 @@ static DWORD Wfp_AddHubPermits(const OMINULL_HUB_TARGETS *hub) {
         int family = ServiceCondition(&rule, cond, &store);
         UINT32 count = 3;
         UINT8 weight = OMINULL_WEIGHT_PERMIT_HUB;
-        /* A followed address rests on a lookup alone: this program's connections only,
-         * and below the blocks so a lying answer can't name a quarantined address. */
-        if (hub->agent_only[i]) {
+        /* The standalone recovery utility is not the service that must call home. */
+#ifdef OMINULL_WFP_EMBEDDED
+        {
             wchar_t path[MAX_PATH];
             if (!self) {
                 DWORD length = GetModuleFileNameW(NULL, path, MAX_PATH);
@@ -441,8 +441,9 @@ static DWORD Wfp_AddHubPermits(const OMINULL_HUB_TARGETS *hub) {
             cond[3].conditionValue.type = FWP_BYTE_BLOB_TYPE;
             cond[3].conditionValue.byteBlob = self;
             count = 4;
-            weight = OMINULL_WEIGHT_PERMIT_ALLOW;
+            if (hub->agent_only[i]) weight = OMINULL_WEIGHT_PERMIT_ALLOW;
         }
+#endif
         status = AddFilterEverywhere(L"Ominull Analyst Hub Pinhole", FWP_ACTION_PERMIT,
                                      weight, cond, count, family);
         if (status != ERROR_SUCCESS) break;
