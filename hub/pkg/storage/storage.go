@@ -2361,17 +2361,7 @@ func (s *Store) analyticsSummaryUncached(tenantID string) (*AnalyticsSummary, er
 		BandwidthTimeline: make([]BandwidthDataPoint, 0),
 	}
 
-	// 1, 2 and 9 in one pass over events.
-	//
-	// These were three separate full scans of the same table: the totals, the
-	// country counts, and the geo card's bytes-and-threats by country. Every
-	// row carries a country (NOT NULL, defaulted), so grouping by it partitions
-	// the table - the totals are the column sums of the same result, and both
-	// cards are orderings of it. On the production database each scan was
-	// costing about a third of a second through the pure-Go sqlite driver, and
-	// the console polls this endpoint; three of them were two thirds of a
-	// second spent re-reading the same 340k rows to answer the same question
-	// three ways, all of it under the read lock.
+	// Country totals, enforcement counts and bytes share one rollup query.
 	type countryRow struct {
 		country                  string
 		count, bytesIn, bytesOut int64
@@ -2567,21 +2557,13 @@ func (s *Store) analyticsSummaryUncached(tenantID string) (*AnalyticsSummary, er
 	}
 	measured := make(map[int64]bucketRow, buckets)
 
-	// The bucket index is computed in SQL so one indexed scan of the window
-	// replaces six queries. strftime('%s') is seconds since the epoch, which
-	// integer-divides into the bucket a row belongs to - but only after the
-	// timestamp is trimmed to whole seconds: these are stored as RFC3339 with
-	// nanosecond precision, and SQLite's date functions return NULL for more
-	// than three fractional digits rather than an error. The WHERE clause still
-	// compares the untouched column, so the index on (tenant_id, timestamp) is
-	// what selects the window.
-	timelineQuery := `SELECT CAST(strftime('%s', substr(timestamp, 1, 19) || 'Z') AS INTEGER) / ? AS bucket,
-		COALESCE(SUM(bytes_in), 0), COALESCE(SUM(bytes_out), 0),
-		COALESCE(SUM(CASE WHEN action='BLOCK' THEN samples ELSE 0 END), 0)
-		FROM events WHERE timestamp >= ?`
+	// The timeline needs the action, but no process, domain or geo joins.
+	timelineQuery := `SELECT CAST(strftime('%s', substr(timestamp, 1, 19)) AS INTEGER) / ? AS bucket,
+		SUM(bytes_in), SUM(bytes_out), SUM(CASE WHEN action='BLOCK' THEN samples ELSE 0 END)
+		FROM flows JOIN flow_shapes ON flow_shapes.id = flows.shape_ref WHERE timestamp >= ?`
 	timelineArgs := []interface{}{bucketMinutes * 60, windowStart}
 	if tenantID != "" {
-		timelineQuery += " AND tenant_id = ?"
+		timelineQuery += " AND endpoint_ref IN (SELECT id FROM flow_endpoints WHERE tenant_id = ?)"
 		timelineArgs = append(timelineArgs, tenantID)
 	}
 	timelineQuery += " GROUP BY bucket"
@@ -2755,11 +2737,11 @@ func (s *Store) diurnalProfilesLocked(tenantID string) (map[int]int64, map[int]i
 	// Include observations within partial boundary hours, not rounded hourly totals.
 	hourly := func(from, to time.Time) (map[int]int64, error) {
 		out := make(map[int]int64)
-		query := `SELECT CAST(strftime('%H', substr(timestamp, 1, 19) || 'Z') AS INTEGER) AS hr, COALESCE(SUM(samples), 0)
-   FROM events WHERE timestamp >= ? AND timestamp < ?`
+		query := `SELECT CAST(substr(timestamp, 12, 2) AS INTEGER) AS hr, SUM(samples)
+			FROM flows WHERE timestamp >= ? AND timestamp < ?`
 		args := []interface{}{from.UTC(), to.UTC()}
 		if tenantID != "" {
-			query += " AND tenant_id = ?"
+			query += " AND endpoint_ref IN (SELECT id FROM flow_endpoints WHERE tenant_id = ?)"
 			args = append(args, tenantID)
 		}
 		query += " GROUP BY hr"
@@ -3055,8 +3037,9 @@ func (s *Store) topologyGraphBetween(cutoff, to time.Time, timeWindow time.Durat
 	}
 
 	query := `SELECT src_ip, dst_ip, protocol, dst_port, action, COALESCE(SUM(bytes_in + bytes_out), 0), COALESCE(SUM(samples), 0),
- SUM(measured_samples), MAX(timestamp)
- FROM events WHERE timestamp >= ? AND timestamp <= ? GROUP BY src_ip, dst_ip, protocol, dst_port, action`
+ SUM(measured), MAX(timestamp)
+ FROM flows JOIN flow_shapes ON flow_shapes.id = flows.shape_ref
+ WHERE timestamp >= ? AND timestamp <= ? GROUP BY src_ip, dst_ip, protocol, dst_port, action`
 	if conversations != nil {
 		// Workspace evidence and edges share one grouping pass. Edge totals are
 		// folded below across process/domain groups by the same graph builder.
