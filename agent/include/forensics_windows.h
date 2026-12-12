@@ -1862,7 +1862,8 @@ static inline bool Forensics_CollectShellHistoryWin(ForensicCollectedItemWin* it
             fseek(hf, start, SEEK_SET);
 
             char header[512];
-            int hlen = snprintf(header, sizeof(header), "=== %s (%ld total bytes, tail %zu bytes) ===\n", histPath, sz, to_read);
+            int hlen = snprintf(header, sizeof(header), "=== %s (%ld total bytes, tail %lu bytes) ===\n", histPath, sz, (unsigned long)to_read);
+            if (hlen < 0 || (size_t)hlen >= sizeof(header)) { fclose(hf); continue; }
 
             if (off + (size_t)hlen + to_read + 32 >= cap) {
                 size_t new_cap = cap * 2;

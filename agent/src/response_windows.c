@@ -313,10 +313,8 @@ void ProcessResponseOffersWindows(const AGENT_CONFIG* config, const char* respJs
         if (is_screen) {
             ScreenSessionParamsWin lp;
             if (Screen_ParsePayloadWindows(offer->payload_json, &lp)) {
-                strncpy(log_sid, lp.session_id, sizeof(log_sid) - 1);
-                log_sid[sizeof(log_sid) - 1] = '\0';
-                strncpy(log_mode, lp.mode, sizeof(log_mode) - 1);
-                log_mode[sizeof(log_mode) - 1] = '\0';
+                snprintf(log_sid, sizeof(log_sid), "%s", lp.session_id);
+                snprintf(log_mode, sizeof(log_mode), "%s", lp.mode);
             }
             Screen_LogSession(log_sid, "offer received", log_mode);
         }
@@ -346,7 +344,9 @@ void ProcessResponseOffersWindows(const AGENT_CONFIG* config, const char* respJs
 
         // 3. Post Acknowledgment to hub
         char ack_body[256];
-        snprintf(ack_body, sizeof(ack_body), "{\"job_id\":\"%s\",\"lease_id\":\"%s\",\"accepted\":true}", offer->job_id, offer->lease_id);
+        int ack_len = snprintf(ack_body, sizeof(ack_body), "{\"job_id\":\"%.*s\",\"lease_id\":\"%.*s\",\"accepted\":true}",
+                               (int)sizeof(offer->job_id), offer->job_id, (int)sizeof(offer->lease_id), offer->lease_id);
+        if (ack_len <= 0 || (size_t)ack_len >= sizeof(ack_body)) continue;
         if (!Hub_PostPathJSON(config, "/api/v1/response/jobs/ack", ack_body, NULL, 0)) {
             // Lease expired, rejected, or transport down
             if (is_screen) Screen_LogSession(log_sid, "ack failed", "lease expired, rejected, or transport down");

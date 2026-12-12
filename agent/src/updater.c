@@ -13,6 +13,7 @@
  */
 
 #include "../include/agent.h"
+#include "../include/windows_path.h"
 #include <winhttp.h>
 #include <bcrypt.h>
 #include <ctype.h>
@@ -34,17 +35,14 @@
  * verifying the file and using it in which anyone could swap it. */
 static bool InstallDir(char* out, size_t cap) {
     char self[MAX_PATH];
-    if (!GetModuleFileNameA(NULL, self, MAX_PATH)) return false;
+    DWORD n = GetModuleFileNameA(NULL, self, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
     char* slash = strrchr(self, '\\');
     if (!slash) return false;
     *slash = '\0';
     if (strlen(self) + 1 > cap) return false;
     snprintf(out, cap, "%s", self);
     return true;
-}
-
-static void PathIn(const char* dir, const char* leaf, char* out, size_t cap) {
-    snprintf(out, cap, "%s\\%s", dir, leaf);
 }
 
 /* ------------------------------------------------------------------- JSON */
@@ -355,14 +353,16 @@ int Update_RunNativeInstaller(const char* packagePath) {
 
 static void RemoveDirTree(const char* dir) {
     char pattern[MAX_PATH];
-    snprintf(pattern, sizeof(pattern), "%s\\*", dir);
+    DWORD attrs = GetFileAttributesA(dir);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+    if (!WinPathJoin(pattern, sizeof(pattern), dir, "*")) return;
     WIN32_FIND_DATAA fd;
     HANDLE h = FindFirstFileA(pattern, &fd);
     if (h != INVALID_HANDLE_VALUE) {
         do {
             if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
             char child[MAX_PATH];
-            PathIn(dir, fd.cFileName, child, sizeof(child));
+            if (!WinPathJoin(child, sizeof(child), dir, fd.cFileName)) continue;
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                 RemoveDirTree(child);
             } else {
@@ -506,16 +506,21 @@ void Update_Apply(const AGENT_CONFIG* config, const char* respJson) {
     char dir[MAX_PATH];
     if (!InstallDir(dir, sizeof(dir))) return;
 
-	char stage[MAX_PATH], archive[MAX_PATH], sigFile[MAX_PATH];
-	PathIn(dir, "update-stage", stage, sizeof(stage));
+    char stage[MAX_PATH], archive[MAX_PATH], sigFile[MAX_PATH], helper[MAX_PATH], current[MAX_PATH];
+    if (!WinPathJoin(stage, sizeof(stage), dir, "update-stage") ||
+        !WinPathJoin(archive, sizeof(archive), stage, "agent.msi") ||
+        !WinPathJoin(sigFile, sizeof(sigFile), stage, "agent.msi.sig") ||
+        !WinPathJoin(helper, sizeof(helper), stage, "ominull-msi-helper.exe") ||
+        !WinPathJoin(current, sizeof(current), dir, "ominulld.exe")) {
+        fprintf(stderr, "[!] Update staging path is too long. Keeping the installed version.\n");
+        return;
+    }
 
     RemoveDirTree(stage);
     if (!CreateDirectoryA(stage, NULL)) {
         printf("[!] Cannot create the update staging directory %s\n", stage);
         return;
     }
-	PathIn(stage, "agent.msi", archive, sizeof(archive));
-	PathIn(stage, "agent.msi.sig", sigFile, sizeof(sigFile));
 
     printf("[*] Hub published agent v%s (running v%s); fetching and verifying before install.\n",
            version, OMINULL_AGENT_VERSION);
@@ -551,10 +556,6 @@ void Update_Apply(const AGENT_CONFIG* config, const char* respJson) {
     free(sigBytes);
     printf("[+] v%s verified against the release key; installing.\n", version);
 
-	char helper[MAX_PATH];
-	PathIn(stage, "ominull-msi-helper.exe", helper, sizeof(helper));
-	char current[MAX_PATH];
-	PathIn(dir, "ominulld.exe", current, sizeof(current));
 	if (!CopyFileA(current, helper, FALSE)) {
 		printf("[!] Agent update v%s: could not stage the MSI helper (Error %lu).\n", version, GetLastError());
 		RemoveDirTree(stage);

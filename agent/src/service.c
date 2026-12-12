@@ -6,6 +6,7 @@
 #include <sddl.h>
 #include <aclapi.h>
 #include "../include/agent.h"
+#include "../include/windows_path.h"
 #include "../include/hub_reply.h"
 #include "../include/hub_scrape.h"
 #include "../include/cert_renewal.h"
@@ -969,7 +970,7 @@ static void SyncSoftwareInventoryWin(const AGENT_CONFIG* config) {
 
     if (SoftwareInvWin_Collect(batch) == 0 && batch->count > 0) {
         if (config->verbose) {
-            printf("[*] Collected %zu authoritative Windows software packages; uploading to Hub...\n", batch->count);
+            printf("[*] Collected %lu Windows software packages for upload.\n", (unsigned long)batch->count);
         }
 
         size_t cap = 2 * 1024 * 1024;
@@ -1528,11 +1529,12 @@ static int BuildServiceCommandLine(const AGENT_CONFIG* config, const char* binar
  * reports the path it used. */
 static bool StoreKeyBesideBinary(const AGENT_CONFIG* config, char* outPath, size_t cap) {
     char binaryPath[MAX_PATH];
-    if (!GetModuleFileNameA(NULL, binaryPath, MAX_PATH)) return false;
+    DWORD n = GetModuleFileNameA(NULL, binaryPath, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
     char* slash = strrchr(binaryPath, '\\');
     if (!slash) return false;
     *slash = '\0';
-    snprintf(outPath, cap, "%s\\%s", binaryPath, AGENT_KEY_FILE);
+    if (!WinPathJoin(outPath, cap, binaryPath, AGENT_KEY_FILE)) return false;
     return WriteProtectedFile(outPath, config->api_key);
 }
 

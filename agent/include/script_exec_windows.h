@@ -29,6 +29,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include "console_idle_windows.h"
+#include "windows_path.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,51 +85,30 @@ static inline bool ScriptExec_IsAllowedInterpreterWindows(const char* interprete
     }
 
     char sysDir[MAX_PATH];
-    if (GetSystemDirectoryA(sysDir, sizeof(sysDir)) == 0) {
-        strncpy(sysDir, "C:\\Windows\\System32", sizeof(sysDir) - 1);
-        sysDir[sizeof(sysDir) - 1] = '\0';
-    }
-
-    // 1. powershell.exe / powershell
-    char psPath[MAX_PATH];
-    snprintf(psPath, sizeof(psPath), "%s\\WindowsPowerShell\\v1.0\\powershell.exe", sysDir);
+    UINT len = GetSystemDirectoryA(sysDir, sizeof(sysDir));
+    if (!len || len >= sizeof(sysDir)) return false;
+    char psPath[MAX_PATH], cmdPath[MAX_PATH];
+    if (!WinPathJoin(psPath, sizeof(psPath), sysDir, "WindowsPowerShell\\v1.0\\powershell.exe") ||
+        !WinPathJoin(cmdPath, sizeof(cmdPath), sysDir, "cmd.exe")) return false;
+    const char *path;
     if (_stricmp(interpreter, "powershell.exe") == 0 || _stricmp(interpreter, "powershell") == 0 ||
         _stricmp(interpreter, psPath) == 0) {
-        if (out_canonical && out_max > 0) {
-            strncpy(out_canonical, psPath, out_max - 1);
-            out_canonical[out_max - 1] = '\0';
-        }
-        return (GetFileAttributesA(psPath) != INVALID_FILE_ATTRIBUTES);
-    }
-
-    // 2. cmd.exe / cmd
-    char cmdPath[MAX_PATH];
-    snprintf(cmdPath, sizeof(cmdPath), "%s\\cmd.exe", sysDir);
-    if (_stricmp(interpreter, "cmd.exe") == 0 || _stricmp(interpreter, "cmd") == 0 ||
-        _stricmp(interpreter, cmdPath) == 0) {
-        if (out_canonical && out_max > 0) {
-            strncpy(out_canonical, cmdPath, out_max - 1);
-            out_canonical[out_max - 1] = '\0';
-        }
-        return (GetFileAttributesA(cmdPath) != INVALID_FILE_ATTRIBUTES);
-    }
-
-    // 3. pwsh.exe / pwsh (PowerShell Core, only when detected)
-    if (_stricmp(interpreter, "pwsh.exe") == 0 || _stricmp(interpreter, "pwsh") == 0) {
-        const char* candidate7 = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
-        if (GetFileAttributesA(candidate7) != INVALID_FILE_ATTRIBUTES) {
-            if (out_canonical && out_max > 0) {
-                strncpy(out_canonical, candidate7, out_max - 1);
-                out_canonical[out_max - 1] = '\0';
-            }
-            return true;
-        }
-        // Only the fixed install path, as terminal_windows.h does: a search
-        // of PATH as SYSTEM would run whatever pwsh.exe comes first.
+        path = psPath;
+    } else if (_stricmp(interpreter, "cmd.exe") == 0 || _stricmp(interpreter, "cmd") == 0 ||
+               _stricmp(interpreter, cmdPath) == 0) {
+        path = cmdPath;
+    } else if (_stricmp(interpreter, "pwsh.exe") == 0 || _stricmp(interpreter, "pwsh") == 0) {
+        path = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+    } else {
         return false;
     }
-
-    return false;
+    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) return false;
+    if (out_canonical) {
+        size_t n = strlen(path) + 1;
+        if (n > out_max) return false;
+        memcpy(out_canonical, path, n);
+    }
+    return true;
 }
 
 /* ---------------------------------------------------------------------------
@@ -223,7 +203,8 @@ static inline void ScriptExec_GetStateDirWin(char* out, size_t out_cap) {
     }
 
     char tmp[MAX_PATH];
-    if (GetTempPathA(sizeof(tmp), tmp) > 0) {
+    DWORD got = GetTempPathA(sizeof(tmp), tmp);
+    if (got && got < sizeof(tmp)) {
         size_t len = strlen(tmp);
         while (len > 0 && (tmp[len - 1] == '\\' || tmp[len - 1] == '/')) {
             tmp[len - 1] = '\0';
@@ -478,13 +459,11 @@ static inline int ScriptExec_RunSupervisedWin(
     char state_dir[MAX_PATH];
     ScriptExec_GetStateDirWin(state_dir, sizeof(state_dir));
 
-    char script_path[MAX_PATH];
-    snprintf(script_path, sizeof(script_path), "%s\\ominull_script_%s.%s",
-             state_dir, job_id, (is_powershell ? "ps1" : "cmd"));
-
-    char param_path[MAX_PATH];
-    snprintf(param_path, sizeof(param_path), "%s\\ominull_params_%s.json",
-             state_dir, job_id);
+    char script_path[MAX_PATH], param_path[MAX_PATH], leaf[MAX_PATH];
+    int n = snprintf(leaf, sizeof(leaf), "ominull_script_%s.%s", job_id, is_powershell ? "ps1" : "cmd");
+    if (n < 0 || (size_t)n >= sizeof(leaf) || !WinPathJoin(script_path, sizeof(script_path), state_dir, leaf)) return 1;
+    n = snprintf(leaf, sizeof(leaf), "ominull_params_%s.json", job_id);
+    if (n < 0 || (size_t)n >= sizeof(leaf) || !WinPathJoin(param_path, sizeof(param_path), state_dir, leaf)) return 1;
 
     // Write parameter file
     HANDLE hParamFile = CreateFileA(param_path, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);

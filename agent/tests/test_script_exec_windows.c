@@ -34,6 +34,11 @@ static void test_interpreter_allowlist(void) {
 
     char canonical[MAX_PATH];
 
+    char path[4];
+    expect("exact path fit", WinPathJoin(path, sizeof(path), "a", "b") && !strcmp(path, "a\\b"));
+    expect("long path refused", !WinPathJoin(path, sizeof(path), "a", "bc"));
+    expect("short canonical buffer refused", !ScriptExec_IsAllowedInterpreterWindows("cmd", path, sizeof(path)) && !path[0]);
+
     // Permitted interpreters
     expect("cmd.exe allowed", ScriptExec_IsAllowedInterpreterWindows("cmd.exe", canonical, sizeof(canonical)));
     expect("cmd allowed", ScriptExec_IsAllowedInterpreterWindows("cmd", canonical, sizeof(canonical)));
@@ -242,10 +247,9 @@ static void test_parameter_delivery(void) {
     // Verify cleanup: script and param files removed
     char state_dir[MAX_PATH];
     ScriptExec_GetStateDirWin(state_dir, sizeof(state_dir));
-    char script_path[MAX_PATH];
-    snprintf(script_path, sizeof(script_path), "%s\\ominull_script_job-win-param-02.cmd", state_dir);
-    char param_path[MAX_PATH];
-    snprintf(param_path, sizeof(param_path), "%s\\ominull_params_job-win-param-02.json", state_dir);
+    char script_path[MAX_PATH], param_path[MAX_PATH];
+    assert(WinPathJoin(script_path, sizeof(script_path), state_dir, "ominull_script_job-win-param-02.cmd"));
+    assert(WinPathJoin(param_path, sizeof(param_path), state_dir, "ominull_params_job-win-param-02.json"));
 
     expect("script file cleaned up", GetFileAttributesA(script_path) == INVALID_FILE_ATTRIBUTES);
     expect("param file cleaned up", GetFileAttributesA(param_path) == INVALID_FILE_ATTRIBUTES);
