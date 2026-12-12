@@ -62,7 +62,7 @@
   const saved={f:a.state.filters,q:a.state.query,s:a.state.section};
   a.state.filters={}; a.state.query=''; a.state.section='assets'; a.render();
   const chip=label=>[...document.querySelectorAll('.fbar .fchip')].find(b=>b.firstChild.textContent===label);
-  assert(chip('All') && chip('With agent') && chip('No agent') && chip('Offline') && chip('Quarantined') && chip('Agent outdated') && chip('Risky ports') && chip('No client cert'),'Filter chip missing');
+  assert(chip('All') && chip('With agent') && chip('No agent') && chip('Offline') && chip('Hub isolation or mesh') && chip('Agent outdated') && chip('Risky ports') && chip('No client cert'),'Filter chip missing');
   assert(chip('All').getAttribute('aria-pressed')==='true','All is not the resting chip');
   chip('With agent').click(); await wait();
   assert(a.state.filters.agented && chip('With agent').getAttribute('aria-pressed')==='true','With agent did not turn on');
@@ -72,7 +72,7 @@
   assert(shown>0 && [...document.querySelectorAll('tr.row')].every(r=>!r.textContent.includes('Outdated')),'No agent list shows an agent');
   chip('All').click(); await wait();
   assert(!a.state.filters.agented && !a.state.filters.noagent,'All did not reset the scope');
-  chip('Quarantined').click(); await wait();
+  chip('Hub isolation or mesh').click(); await wait();
   assert(a.state.filters.quarantined,'Quarantined chip did not filter');
   const clear=[...document.querySelectorAll('.fbar .btn')].find(b=>b.textContent==='Clear filters'); assert(clear,'No way to clear filters'); clear.click(); await wait();
   assert(Object.keys(a.state.filters).length===0,'Clear filters left a filter on');
@@ -187,7 +187,7 @@
   /* api-02: the agent and the hub disagree about isolation. */
   const api = asset('linux-prod-api-02');
   a.openRoute(api.key);
-  await until(() => /Hub and agent disagree/.test(cardText()), 'the api-02 mismatch');
+  await until(() => /Hub and agent disagree/.test(document.querySelector('.route').textContent), 'the api-02 mismatch');
   assert(/Isolation mismatch/.test(head()) && /Watch and signed scripts/.test(cardText()),'api-02 chips or level missing: '+head());
   a.closeRoute();
   /* An agent too old to report: the card says why instead of staying empty. */
@@ -237,6 +237,36 @@
  });
  await check('timestamps sort by epoch across offsets and year boundaries', () => {
   for(const iso of ['2025-12-31T23:59:59Z','2026-01-01T01:00:00+02:00','2026-09-09T10:02:01Z']) assert(a.cellSortKey(a.cellText(a.stamp(new Date(iso))))===Date.parse(iso),'Time sorted as display text');
+ });
+ await check('finding opens the bound host, confirms isolation and follows release', async () => {
+  const until = async (fn, what) => { for(let i=0;i<80;i++){ if(fn()) return; await wait(); } throw Error(what); };
+  const id='linux-prod-db-01', finding='alert-bandwidth-04';
+  const button=key=>document.querySelector('[data-key="'+key+'"]');
+  const host=()=>a.state.assets.find(x=>x.endpoint && x.endpoint.id===id);
+  const previous=a.state.section;
+  try {
+   a.state.section='alerts'; await a.refresh(); a.render();
+   button('finding-'+finding).click();
+   assert(document.activeElement.matches('.alert-detail'),'Finding did not move focus to evidence');
+   const isolate=()=>button('isolate-'+finding);
+   isolate().focus(); isolate().click();
+   await until(()=>document.querySelector('.sheet-isolation'),'No isolation confirmation');
+   assert(!host().isolated && document.querySelector('.sheet').textContent.includes('corp-default · '+id),'Wrong target or acted before confirmation');
+   assert(document.activeElement.ariaLabel==='Close','Confirmation focused a destructive action');
+   a.render(); a.closeSheet();
+   assert(document.activeElement===isolate(),'Lost the opener on refresh');
+   isolate().click();
+   await until(()=>document.querySelector('.sheet-isolation'),'No second confirmation');
+   document.querySelector('.sheet-foot .btn-crit').click();
+   await until(()=>host().isolated && !document.querySelector('.sheet'),'Hub request missing');
+   button('open-'+finding).click();
+   await until(()=>button('release-host-'+id),'Wrong host or missing release');
+   assert(document.querySelector('.route .isolation-evidence').textContent.includes('Agent last reported isolated'),'No agent evidence');
+   button('release-host-'+id).click();
+   await until(()=>!host().isolated && document.querySelector('.route .isolation-evidence').textContent.includes('Agent last reported not isolated'),'Release report missing');
+  } finally {
+   a.closeAllSheets(); a.closeRoute(); a.state.expandedAlertId=''; a.state.section=previous; a.render();
+  }
  });
  await check('host history ignores globally excluded alerts and unrelated traffic', async () => {
   /* A demo host read from an earlier check may still be in flight (demo replies take 40 ms); let it land so this read is the mocked one. */
@@ -520,6 +550,14 @@
    assert(!errors.length,role+': '+errors[0]);
    const hasCorrect=[...route.querySelectorAll('button')].some(b=>b.textContent==='Correct…');
    assert(hasCorrect===canChange,role+': the Correct button is '+(hasCorrect?'shown':'hidden'));
+   w.audit.closeRoute();
+   w.audit.state.section='alerts'; w.audit.render();
+   const byKey=key=>frame.contentDocument.querySelector('[data-key="'+key+'"]');
+   byKey('finding-alert-bandwidth-04').click();
+   assert(byKey('isolate-alert-bandwidth-04').disabled===(role==='auditor'),role+': wrong isolation access');
+   byKey('finding-alert-ioc-01').click();
+   byKey('open-alert-ioc-01').click();
+   assert(byKey('release-host-win11-corp-exec').disabled===(role==='auditor'),role+': wrong release access');
    frame.remove();
   }
  });

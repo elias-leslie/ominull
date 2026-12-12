@@ -1422,7 +1422,7 @@
     var agoS = function (m) { return Math.round((Date.now() - m * 60000) / 1000); };
     return { endpoints: eps.map(function (e) {
       var row = { endpoint_id: e.id, hostname: e.hostname, agent_version: e.driver_version, verification: "agent", trust_bundle: "signed", keys: "all pinned",
-        profile: DEMO_PROFILES[e.id] || "engagement", ceiling: "", host_authority: false, hub_isolated: !!e.is_isolated, agent_isolated: !!e.is_isolated, reported_at: new Date(Date.now() - 40000).toISOString() };
+        profile: DEMO_PROFILES[e.id] || "engagement", ceiling: "", host_authority: false, hub_isolated: !!e.is_isolated, agent_isolated: !!e.is_isolated, reported_at: new Date().toISOString() };
       if (e.id === "linux-prod-db-01") {
         Object.assign(row, { ceiling: "signed-scripts", host_authority: true, host_keys: [{ id: "a1", role: "tap" }, { id: "b2", role: "auto" }],
           host_allow: [{ name: "btrfs-scrub", sha256: "x", modes: ["audit", "enforce"] }, { name: "cleanup", sha256: "y", modes: ["enforce"] }],
@@ -1894,10 +1894,17 @@
       else DEMO_TUNING = null;
       return demoTuning();
     }
-    if (base === "/api/v1/endpoints/isolate") { setIso(body && body.endpoint_id, true); return { status: "isolated" }; }
-    if (base === "/api/v1/endpoints/unisolate") { setIso(body && body.endpoint_id, false); return { status: "released" }; }
-    if (base === "/api/v1/endpoints/isolate-bulk") { arrayOf(body && (body.ids || body.endpoint_ids)).forEach(function (id) { setIso(id, true); }); return { status: "isolated" }; }
-    if (base === "/api/v1/endpoints/unisolate-bulk") { arrayOf(body && (body.ids || body.endpoint_ids)).forEach(function (id) { setIso(id, false); }); return { status: "released" }; }
+    if (base === "/api/v1/endpoints/isolate" || base === "/api/v1/endpoints/unisolate") {
+      var on = base === "/api/v1/endpoints/isolate";
+      setIso(body.endpoint_id, on);
+      return { status: on ? "isolated" : "unisolated", endpoint_id: body.endpoint_id };
+    }
+    if (base === "/api/v1/endpoints/isolate-bulk" || base === "/api/v1/endpoints/unisolate-bulk") {
+      var isolate = base === "/api/v1/endpoints/isolate-bulk";
+      var targets = arrayOf(body && body.ids);
+      targets.forEach(function (id) { setIso(id, isolate); });
+      return { status: isolate ? "isolated" : "unisolated", affected_endpoints: targets.length };
+    }
     if (base === "/api/v1/detection/expected/mark") {
       var marked = (DEMO_CACHE["/api/v1/anomalies"] || []).filter(function (a) { return a.id === (body && body.id); })[0];
       DEMO_CACHE["/api/v1/anomalies"] = DEMO_CACHE["/api/v1/anomalies"].filter(function (a) { return a.id !== (body && body.id); });
@@ -2001,14 +2008,14 @@
 
   var STATE_ONLINE = { tone: "ok", glyph: "g-online", word: "Online" };
   var STATE_OFFLINE = { tone: "idle", glyph: "g-offline", word: "Offline" };
-  var STATE_QUARANTINED = { tone: "crit", glyph: "g-quarantine", word: "Quarantined" };
+  var HEARTBEAT_WINDOW = 30000; // Same online window as handleEndpoints.
   var STATE_NOAGENT = { tone: "warn", glyph: "g-watch", word: "No agent" };
   var STATE_SILENT = { tone: "idle", glyph: "g-unknown", word: "Silent" };
 
   function endpointOnline(ep) {
     if (ep.status === "online") return true;
     var t = parseTime(ep.last_seen_at);
-    return !!t && (Date.now() - t.getTime()) < 30000;
+    return !!t && (Date.now() - t.getTime()) < HEARTBEAT_WINDOW;
   }
 
   /* The asset row an endpoint id belongs to.
@@ -2032,18 +2039,96 @@
     return null;
   }
 
-  /* Same question asked from an alert, which may carry a hostname and no id. */
+  // A hostname can be reused, even inside one tenant.
   function assetForAlert(a) {
-    if (!a) return null;
-    var found = assetForEndpoint(a.endpoint_id);
-    if (found) return found;
-    if (!a.hostname) return null;
-    for (var k in state.assetByKey) {
-      if (!Object.prototype.hasOwnProperty.call(state.assetByKey, k)) continue;
-      var asset = state.assetByKey[k];
-      if (asset && asset.name && asset.name === a.hostname) return asset;
+    var asset = a && assetForEndpoint(a.endpoint_id);
+    if (!asset || asset.endpoint.status === "retired") return null;
+    var tenant = asset.endpoint.tenant_id || "default";
+    if ((a.tenant_id || "default") !== tenant || (asset.tenantId && asset.tenantId !== tenant)) return null;
+    return asset;
+  }
+
+  // A successful POST records intent. A report already on screen cannot
+  // confirm it. After reload only the two server views are available.
+  var isolationPending = new Map();
+  function awaitIsolationReport(ep, on) {
+    var t = lockRow(ep.id);
+    isolationPending.set(ep.id, {tenant: ep.tenant_id, on: on, previous: t && t.reported_at});
+  }
+
+  function isolationState(ep) {
+    var t = lockRow(ep.id);
+    var pending = isolationPending.get(ep.id);
+    var at = t && parseTime(t.reported_at);
+    var seen = t && t.verification === "agent" && typeof t.agent_isolated === "boolean";
+    var offline = ep.status === "offline" || !endpointOnline(ep);
+    var mismatch = seen && (t.disagrees || t.agent_isolated !== ep.is_isolated);
+    var failed = state.fleetTrustError || (resources["/api/v1/endpoints"] || {}).error;
+    var info = state.baselineByEndpoint[ep.id];
+    var readiness = info && info.resolution && info.resolution.readiness;
+    var age = at ? Date.now() - at.getTime() : NaN;
+    var stale = age >= HEARTBEAT_WINDOW;
+    if (pending && (ep.tenant_id !== pending.tenant ||
+        (!failed && seen && at && (!pending.previous || at > parseTime(pending.previous))))) {
+      isolationPending.delete(ep.id);
+      pending = null;
     }
-    return null;
+    function badge(word, tone) {
+      return { word: word, tone: tone || "warn", glyph: tone === "crit" ? "g-quarantine" : "g-watch",
+        pending: pending, offline: offline, failed: failed, reported: seen, at: at, stale: stale, readiness: readiness };
+    }
+    if (failed || typeof ep.is_isolated !== "boolean") return badge("Isolation unknown");
+    if (pending) return badge(pending.on ? "Isolation pending" : "Release pending");
+    if (t && t.hub_isolated !== ep.is_isolated) return badge("Hub conflict", "crit");
+    if (offline) return badge("Offline", "idle");
+    if (!seen) return badge(ep.is_isolated ? "Unconfirmed" : "Isolation unknown");
+    if (!Number.isFinite(age) || age < 0) return badge("Isolation unknown");
+    if (stale) return badge("Stale report");
+    if (mismatch) return badge("Isolation mismatch", "crit");
+    if (readiness && readiness.last_applied) return badge("Check agent note", "warn");
+    return ep.is_isolated ? badge("Isolated", "crit") : badge("Not isolated", "ok");
+  }
+
+  function retryIsolation(ep) {
+    return h("button", { cls: "btn mini", type: "button", text: "Retry", on: { click: function () {
+      ["/api/v1/endpoints", "/api/v1/fleet/trust", "/api/v1/baseline/endpoint?endpoint_id=" + encodeURIComponent(ep.id)].forEach(function (path) {
+        if (resources[path]) resources[path].retryAt = 0;
+      });
+      refresh();
+    } } });
+  }
+
+  function isolationEvidence(ep) {
+    var status = isolationState(ep);
+    var t = lockRow(ep.id);
+    var at = status.at;
+    var pending = status.pending;
+    var failed = status.failed;
+    var hub = pending ? pending.on : ep.is_isolated;
+    var detail = hub === true ? "Hub requests isolation." : hub === false ? "Isolation is off at the hub." : "Hub setting unknown.";
+    if (failed) detail = "Last known setting. " + detail;
+    if (status.offline) detail += " Agent offline. Check again when it reconnects.";
+    if (status.reported) {
+      detail += " Agent last reported " + (t.agent_isolated ? "isolated" : "not isolated") +
+        (t.isolation_source ? " (" + t.isolation_source + ")" : "") + (at ? " at " + stampText(at) : " at an unknown time") + ".";
+      if (status.stale && !status.offline) detail += " Verify on the host or wait for a fresh report.";
+      if (t.hub_isolated !== ep.is_isolated) detail += " The hub views differ. Refresh before acting.";
+      else if (!pending && (t.disagrees || t.agent_isolated !== hub)) detail += " Hub and agent disagree. Check the latest refusal and the Network tab.";
+      if (t.isolation_source === "local" && t.agent_isolated) detail += " Check local isolation with the host administrator.";
+    } else if (!failed) {
+      detail += !state.fleetTrust ? " Reading agent reports…" : t && t.verification === "hub-only"
+        ? " This agent cannot confirm isolation. Verify on the host." : " No agent report available.";
+    }
+    if (pending && !status.stale && !status.offline) detail += " Waiting for a newer agent report.";
+    if (ep.monitor_only) detail += " Monitor only. The hub refuses isolation.";
+    if (t && t.refused && (pending || t.disagrees)) detail += " Last agent refusal" + (t.refused_at ? " at " + stampText(new Date(t.refused_at * 1000)) : "") + " · " + t.refused;
+    var readiness = status.readiness;
+    return h("div", { cls: "isolation-evidence", role: "status" },
+      chip(status.tone, status.word), " " + detail,
+      failed ? h("div", { cls: "note note-warn", text: "Could not refresh isolation. " + (failed.message || failed) }) : null,
+      failed ? retryIsolation(ep) : null,
+      readiness && readiness.last_applied ? h("div", { cls: "note note-crit", text: "Agent note · " +
+        stampText(parseTime(readiness.reported_at)) + " · " + readiness.last_applied }) : null);
   }
 
   /* One row per host, from the server's asset graph.
@@ -2118,7 +2203,11 @@
       var quiet = !seen || (Date.now() - seen.getTime()) > 3600000;
 
       var st;
-      if (ep) st = ep.is_isolated ? STATE_QUARANTINED : (online ? STATE_ONLINE : STATE_OFFLINE);
+      if (ep) {
+        var trust = lockRow(ep.id);
+        st = ep.is_isolated || isolationPending.has(ep.id) || (trust && (trust.agent_isolated || trust.hub_isolated))
+          ? isolationState(ep) : (online ? STATE_ONLINE : STATE_OFFLINE);
+      }
       else st = quiet ? STATE_SILENT : STATE_NOAGENT;
 
       var roleClaim = bestClaim(a, "role");
@@ -2195,7 +2284,7 @@
   var FILTERS = {
     agented: { label: "With agent", test: function (a) { return a.evidence.agent; } },
     noagent: { label: "No agent", test: function (a) { return !a.evidence.agent; } },
-    quarantined: { label: "Quarantined", test: function (a) { return a.isolated || a.meshed; } },
+    quarantined: { label: "Hub isolation or mesh", test: function (a) { return a.isolated || a.meshed; } },
     outdated: { label: "Agent outdated", test: function (a) { return a.stale; } },
     risky: { label: "Risky ports", test: function (a) { return a.riskyPorts > 0; } },
     keyonly: { label: "No client cert", test: function (a) { return a.evidence.agent && !(a.endpoint && a.endpoint.cert_cn); } },
@@ -2235,7 +2324,7 @@
       risky: count(function (x) { return x.riskyPorts > 0; }),
       offline: count(function (x) { return x.evidence.agent && !x.online; }),
       hostlocked: count(FILTERS.hostlocked.test),
-      isomismatch: count(FILTERS.isomismatch.test),
+      isomismatch: state.fleetTrust ? count(FILTERS.isomismatch.test) : null,
       /* A new agent can report with its unique device credential before direct
          native mTLS is enabled. This is the number still missing the extra
          certificate proof before --client-certs required is safe. */
@@ -2313,7 +2402,7 @@
            the feeds held 200 or 200,000. */
         { label: "Indicators", value: capped(state.iocs.length, IOC_PAGE) },
         { label: "Mesh quarantined", value: String(state.meshPeers.length), tone: state.meshPeers.length ? "crit" : "" },
-        { label: "Isolated hosts", value: String(stats.quarantined), tone: stats.quarantined ? "crit" : "" }
+        { label: "Hub isolation or mesh", value: String(stats.quarantined), tone: stats.quarantined ? "crit" : "" }
       ];
     }
     if (state.section === "access") {
@@ -2441,9 +2530,9 @@
       menu.appendChild(h("div", { cls: "sep" }));
       menu.appendChild(h("div", { cls: "lbl", text: "Containment" }));
       if (asset.isolated) {
-        menu.appendChild(menuItem("Release host", "i-unlock", null, function () { setIsolation(asset, false); }));
+        menu.appendChild(menuItem("Release host", "i-unlock", null, function () { setIsolation(asset, false); }, { disabled: READ_ONLY }));
       } else {
-        menu.appendChild(menuItem("Isolate host", "i-lock", "i", function () { setIsolation(asset, true); }, { danger: true }));
+        menu.appendChild(menuItem("Isolate host", "i-lock", "i", function () { setIsolation(asset, true); }, { danger: true, disabled: READ_ONLY }));
       }
 
       if (asset.meshed) {
@@ -2531,37 +2620,72 @@
     }
   }
 
+  function isolationTarget(asset) {
+    var ep = asset.endpoint;
+    return asset.name + " · " + (ep.tenant_id || "default") + " · " + ep.id;
+  }
+
+  function sameTarget(asset) {
+    var current = state.assetByKey[asset.key];
+    return current && current.endpoint && current.endpoint.id === asset.endpoint.id &&
+      current.endpoint.tenant_id === asset.endpoint.tenant_id && current.endpoint.status !== "retired" &&
+      (!current.tenantId || current.tenantId === (current.endpoint.tenant_id || "default"));
+  }
+
+  function isolationFailure(action, target, e) {
+    var refused = e.status >= 400 && e.status < 500 && e.status !== 408;
+    var done = arrayOf(e.body && e.body.isolated);
+    openSheet(action + (refused ? " refused" : " result uncertain"), h("div", { cls: "stack isolation-evidence" },
+      h("b", { text: target }),
+      h("p", { cls: "note note-crit", role: "alert", text: e.message }),
+      done.length ? h("p", { text: "Hub recorded isolation for " + done.join(", ") + ". Check each agent report." }) : null,
+      h("p", { text: refused ? "Review the reason before trying again." : "Check the hub setting and agent report before retrying." })),
+      [h("button", { cls: "btn", type: "button", text: "Close", on: { click: closeSheet } })]);
+    refresh();
+  }
+
   function setIsolation(asset, on) {
-    if (!asset.endpoint) { toast("No agent on " + asset.name + " \u2014 use mesh quarantine", "warn"); return; }
-    /* Isolating asks first. Not for ceremony - the question "what can this host
-       still reach once I cut it off" has an answer, and the moment to read it
-       is before the cut, not while standing in front of the machine. Releasing
-       needs no such screen: it only ever gives access back. */
-    if (on) { confirmIsolate(asset); return; }
-    request("/api/v1/endpoints/unisolate", "POST", { endpoint_id: asset.endpoint.id }).then(function () {
-      toast("Released " + asset.name, "ok");
-      refresh();
-    }).catch(function (e) { toast("Release failed: " + e.message, "crit"); });
+    if (READ_ONLY) return;
+    if (!asset.endpoint) { toast("No agent on " + asset.name + " — use mesh quarantine", "warn"); return; }
+    if (!sameTarget(asset)) { toast("This host changed. Reopen it before acting.", "warn"); return; }
+    if (!on) { sendIsolation(asset, false); return; }
+    readBaseline(asset.endpoint.id).then(function (info) {
+      if (!sameTarget(asset)) { toast("This host changed. Reopen it before acting.", "warn"); return; }
+      openIsolateSheet(state.assetByKey[asset.key], info);
+    }).catch(function (e) { toast("Could not read the baseline. " + e.message, "crit"); });
   }
 
-  function doIsolate(asset, force) {
-    var body = { endpoint_id: asset.endpoint.id, allow_ips: [] };
+  function sendIsolation(asset, on, force) {
+    if (!sameTarget(asset)) { closeSheet(); toast("This host changed. Reopen it before acting.", "warn"); return; }
+    var ep = asset.endpoint;
+    var body = { endpoint_id: ep.id };
+    if (on) body.allow_ips = [];
     if (force) body.force = true;
-    request("/api/v1/endpoints/isolate", "POST", body).then(function () {
-      closeSheet();
-      toast("Isolated " + asset.name + (force ? " \u2014 readiness overridden" : ""), "crit");
-      delete state.baselineByEndpoint[asset.endpoint.id];
+    var action = on ? "Isolation" : "Release";
+    var sheet = sheetEl;
+    request("/api/v1/endpoints/" + (on ? "isolate" : "unisolate"), "POST", body).then(function (result) {
+      if (!result || result.endpoint_id !== ep.id || result.status !== (on ? "isolated" : "unisolated")) {
+        throw new Error("The hub reply did not confirm this request for this host.");
+      }
+      if (sheet && sheet === sheetEl) closeSheet();
+      awaitIsolationReport(ep, on);
+      toast(action + " requested for " + asset.name + (force ? " · readiness overridden" : "") + ". Check the next agent report.", "warn");
       refresh();
-    }).catch(function (e) { toast("Isolation failed: " + e.message, "crit"); });
+    }).catch(function (e) { isolationFailure(action, isolationTarget(asset), e); });
   }
 
-  function confirmIsolate(asset) {
-    request("/api/v1/baseline/endpoint?endpoint_id=" + encodeURIComponent(asset.endpoint.id))
-      .then(function (info) {
-        state.baselineByEndpoint[asset.endpoint.id] = info || {};
-        openIsolateSheet(asset, info || {});
-      })
-      .catch(function (e) { toast("Could not read the baseline: " + e.message, "crit"); });
+  function readBaseline(id) {
+    return request("/api/v1/baseline/endpoint?endpoint_id=" + encodeURIComponent(id)).then(function (info) {
+      if (!info || !info.resolution || info.resolution.endpoint_id !== id ||
+          typeof info.ready !== "boolean" || (!info.ready && !info.blocker)) {
+        throw new Error("No matching readiness result for this host.");
+      }
+      state.baselineByEndpoint[id] = info;
+      return info;
+    }).catch(function (e) {
+      state.baselineByEndpoint[id] = { error: e.message };
+      throw e;
+    });
   }
 
   function openIsolateSheet(asset, info) {
@@ -2569,34 +2693,33 @@
     var uncovered = arrayOf(res.uncovered);
 
     var body = h("div", { cls: "stack" },
-      h("p", { cls: "why" },
-        h("b", { text: asset.name }),
-        document.createTextNode(" keeps only what is listed here. Every other flow, in both directions, stops.")),
-      simpleTable(["Permitted", "Destination", "Wire"], wireRows(info.wire, info.always_permitted)),
+      h("b", { cls: "isolation-evidence", text: isolationTarget(asset) }),
+      isolationEvidence(asset.endpoint),
+      h("p", { cls: "why", text: "When the agent applies isolation, connections outside the permitted list can stop. Verify the next agent report." }),
+      info.blocker ? h("p", { cls: "note note-crit", role: "alert", text: info.blocker }) : null,
+      info.warning ? h("p", { cls: "note note-warn", role: "alert", text: info.warning }) : null,
+      !info.ready && !asset.endpoint.monitor_only ? h("p", { cls: "pending", text: "An override is recorded. If the agent loses contact, recovery may require local access." }) : null,
+      stackOnPhone(simpleTable(["Permitted", "Destination", "Wire"], wireRows(info.wire, info.always_permitted), { sortable: false })),
       uncovered.length
-        ? h("div", {},
-            h("p", { cls: "note note-crit", role: "alert", text: "This host is using services the baseline does not cover. Isolating it cuts them off." }),
-            simpleTable(["Not covered", "Destination"], uncovered.map(function (u) {
-              return [h("span", { text: u.service }), h("span", { cls: "ip", text: u.destination })];
-            })))
-        : null,
-      info.blocker && !uncovered.length ? h("p", { cls: "note note-crit", role: "alert", text: info.blocker }) : null,
-      info.warning ? h("p", { cls: "note note-warn", role: "alert", text: info.warning }) : null);
+        ? stackOnPhone(simpleTable(["Not covered", "Destination"], uncovered.map(function (u) {
+            return [h("span", { text: u.service }), h("span", { cls: "ip", text: u.destination })];
+          }), { sortable: false })) : null);
 
-    var confirm = info.ready
-      ? h("button", { cls: "btn btn-primary", type: "button", text: "Isolate", on: { click: function () { doIsolate(asset, false); } } })
-      : h("button", { cls: "btn btn-crit", type: "button", text: "Isolate anyway", on: { click: function () { doIsolate(asset, true); } } });
+    var confirm = h("button", {
+      cls: info.ready ? "btn btn-primary" : "btn btn-crit", type: "button", text: info.ready ? "Isolate" : "Isolate anyway",
+      on: { click: function () { confirm.disabled = true; sendIsolation(asset, true, !info.ready); } }
+    });
 
     var actions = [h("button", { cls: "btn", type: "button", text: "Cancel", on: { click: closeSheet } })];
-    if (!info.ready && IS_ADMIN) {
+    if (!info.ready && IS_ADMIN && !asset.endpoint.monitor_only) {
       actions.push(h("button", {
         cls: "btn", type: "button", text: "Fix the baseline",
         on: { click: function () { proposeBaseline(asset); } }
       }));
     }
-    actions.push(confirm);
+    if (!asset.endpoint.monitor_only) actions.push(confirm);
 
-    openSheet("Isolate " + asset.name, body, actions);
+    openSheet("Isolate " + asset.name, body, actions, "sheet-isolation");
   }
 
   /* The one confirmation shape, taken from openIsolateSheet above: what is
@@ -2779,6 +2902,7 @@
   }
 
   function bulkIsolate(on) {
+    if (READ_ONLY) return;
     var keys = selectedKeys();
     var assets = keys.map(function (k) { return state.assetByKey[k]; })
       .filter(function (a) { return a && a.endpoint; });
@@ -2790,53 +2914,62 @@
        no confirmation. The names are listed because "40 hosts" is not enough
        information to notice that the selection is wrong. */
     if (on) {
-      var names = assets.map(function (a) { return a.name || a.ip || a.endpoint.id; });
+      var names = assets.map(isolationTarget);
       confirmSheet({
         title: "Isolate " + ids.length + " host" + (ids.length === 1 ? "" : "s"),
-        consequence: "Each host keeps only its link to this hub. Every other inbound and outbound flow is dropped at the agent - sessions, shares, backups, anything that host serves to anyone else stops immediately.",
-        detail: names.slice(0, 8).join(", ") + (names.length > 8 ? " and " + (names.length - 8) + " more" : ""),
+        consequence: "Each agent can interrupt sessions and services when it applies isolation. Offline hosts must reconnect. Check each agent report afterward.",
+        detail: names.join(", "),
         confirmLabel: "Isolate " + ids.length + " host" + (ids.length === 1 ? "" : "s"),
         requireText: ids.length >= 5 ? "ISOLATE" : null,
-        onConfirm: function () { sendBulkIsolate(ids, true); }
+        onConfirm: function () { sendBulkIsolate(assets, true); }
       });
       return;
     }
-    sendBulkIsolate(ids, false);
+    sendBulkIsolate(assets, false);
   }
 
-  function sendBulkIsolate(ids, on) {
+  function sendBulkIsolate(assets, on) {
+    var ids = assets.map(function (asset) { return asset.endpoint.id; });
     var path = on ? "/api/v1/endpoints/isolate-bulk" : "/api/v1/endpoints/unisolate-bulk";
-    var send = function (force) {
-      /* scope "ids" is what makes this the selection. The hub reads `ids`;
-         this sent `endpoint_ids`, which the hub ignored, and an absent scope
-         defaults to "all": isolating three selected hosts isolated the fleet. */
+    var action = on ? "Isolation" : "Release";
+    function send(force) {
+      if (!assets.every(sameTarget)) { toast("The selected hosts changed. Review the selection.", "warn"); return; }
       var body = { scope: "ids", ids: ids };
-      if (on) { body.allow_ips = []; }
+      if (on) body.allow_ips = [];
       if (force) body.force = true;
-      return request(path, "POST", body).then(function () {
-        closeSheet();
-        toast((on ? "Isolated " : "Released ") + ids.length + " host" + (ids.length === 1 ? "" : "s"), on ? "crit" : "ok");
-        state.baselineByEndpoint = {};
+      request(path, "POST", body).then(function (result) {
+        var skipped = arrayOf(result && result.excluded_monitor_only);
+        var count = result && result.affected_endpoints;
+        var complete = count === ids.length - skipped.length && skipped.every(function (id) { return ids.indexOf(id) >= 0; });
+        if (complete) assets.forEach(function (a) {
+          if (skipped.indexOf(a.endpoint.id) < 0) awaitIsolationReport(a.endpoint, on);
+        });
+        var summary = action + " requested for " + (typeof count === "number" ? count : "an unknown number") +
+          " of " + ids.length + ". Check each agent report.";
+        if (skipped.length || !complete) {
+          openSheet(action + " results", h("div", { cls: "stack isolation-evidence" },
+            h("p", { text: summary }), skipped.length ? h("p", { text: "Skipped monitor-only hosts · " + skipped.join(", ") }) : null),
+            [h("button", { cls: "btn", type: "button", text: "Close", on: { click: closeSheet } })]);
+        } else toast(summary, "warn");
         refresh();
+      }).catch(function (e) {
+        if (on && !force && e.status === 409 && e.body && e.body.override && ids.indexOf(e.body.endpoint_id) >= 0) {
+          openBulkBlockedSheet(ids, e.body, send);
+        } else isolationFailure(action, ids.join(", "), e);
       });
-    };
-    send(false).catch(function (e) {
-      /* The gate refuses the whole batch on one unready host, and says which.
-         A toast would leave the operator guessing which of forty it was. */
-      if (e.status === 409 && e.body) { openBulkBlockedSheet(ids, e.body, send); return; }
-      toast("Bulk action failed: " + e.message, "crit");
-    });
+    }
+    send(false);
   }
 
   function openBulkBlockedSheet(ids, info, send) {
     var uncovered = arrayOf(info.uncovered);
     var body = h("div", { cls: "stack" },
       h("p", { cls: "note note-crit", role: "alert", text: info.error || "One of the selected hosts is not ready to be isolated." }),
-      h("p", { cls: "pending", text: "Blocked on " + (info.endpoint_id || "an endpoint") + ". Nothing has been isolated." }),
+      h("p", { cls: "pending", text: "Blocked on " + (info.endpoint_id || "an endpoint") + ". The hub declined this batch." }),
       uncovered.length
-        ? simpleTable(["Not covered", "Destination"], uncovered.map(function (u) {
+        ? stackOnPhone(simpleTable(["Not covered", "Destination"], uncovered.map(function (u) {
             return [h("span", { text: u.service }), h("span", { cls: "ip", text: u.destination })];
-          }))
+          }), { sortable: false }))
         : null,
       h("p", { cls: "pending", text: "Isolating anyway applies to all " + ids.length + " selected host" + (ids.length === 1 ? "" : "s") + " and is recorded as an override." }));
 
@@ -2846,7 +2979,8 @@
         cls: "btn btn-crit", type: "button", text: "Isolate anyway",
         on: {
           click: function () {
-            send(true).catch(function (e2) { toast("Bulk action failed: " + e2.message, "crit"); });
+            closeSheet();
+            send(true);
           }
         }
       })
@@ -3034,7 +3168,7 @@
       }));
     if (ep) {
       acts.appendChild(h("button", {
-        cls: "btn", type: "button", text: asset.isolated ? "Release" : "Isolate", disabled: READ_ONLY,
+        cls: "btn", type: "button", text: asset.isolated ? "Release" : "Isolate", disabled: READ_ONLY, "data-key": "contain-" + ep.id,
         "data-danger": asset.isolated ? null : "true",
         on: { click: function (e) { e.stopPropagation(); setIsolation(asset, !asset.isolated); } }
       }));
@@ -3334,15 +3468,15 @@
     }
     function chipBtn(id, label, n, tone, pressed, onClick) {
       return h("button", { cls: "fchip", type: "button", "data-tone": n ? (tone || "") : "", "aria-pressed": pressed ? "true" : "false",
-        disabled: !n && !pressed && !!id, title: id ? "Show only: " + label.toLowerCase() : "Show every machine",
-        on: { click: onClick } }, h("span", { text: label }), h("b", { text: String(n) }));
+        disabled: !n && !pressed && !!id, title: n === null ? "Agent reports unavailable" : id ? "Show only: " + label.toLowerCase() : "Show every machine",
+        on: { click: onClick } }, h("span", { text: label }), h("b", { text: n === null ? "—" : String(n) }));
     }
     var scope = [
       chipBtn("", "All", stats.total, "", !state.filters.agented && !state.filters.noagent, function () { delete state.filters.agented; delete state.filters.noagent; state.cursorKey = ""; syncURL(true); render(); }),
       chipBtn("agented", "With agent", stats.agented, "", !!state.filters.agented, function () { setFilter("agented", !state.filters.agented); }),
       chipBtn("noagent", "No agent", stats.noagent, "warn", !!state.filters.noagent, function () { setFilter("noagent", !state.filters.noagent); })
     ];
-    var problems = [["offline", "Offline", stats.offline, "warn"], ["quarantined", "Quarantined", stats.quarantined, "crit"],
+    var problems = [["offline", "Offline", stats.offline, "warn"], ["quarantined", "Hub isolation or mesh", stats.quarantined, "crit"],
       ["outdated", "Agent outdated", stats.outdated, "warn"], ["risky", "Risky ports", stats.risky, "warn"],
       ["keyonly", "No client cert", stats.keyonly, "warn"], ["isomismatch", "Isolation mismatch", stats.isomismatch, "crit"],
       ["hostlocked", "Host-locked", stats.hostlocked, ""]].map(function (f) {
@@ -3420,7 +3554,7 @@
         var collapsed = !!state.collapsedGroups[currentGroup];
         var meta = g.n + (g.n === 1 ? " machine" : " machines") +
           (g.noagent ? " · " + g.noagent + " without an agent" : "") +
-          (g.q ? " · " + g.q + " quarantined" : "");
+          (g.q ? " · " + g.q + " under hub isolation or mesh policy" : "");
         (function (key) {
           var toggle = function () {
             if (state.collapsedGroups[key]) delete state.collapsedGroups[key];
@@ -3517,11 +3651,11 @@
       }
       if (agentedSelected.length > 0) {
         acts.push(h("button", {
-          cls: "btn mini", type: "button", text: "Isolate (" + agentedSelected.length + ")",
+          cls: "btn mini", type: "button", disabled: READ_ONLY, text: "Isolate (" + agentedSelected.length + ")",
           on: { click: function () { bulkIsolate(true); } }
         }));
         acts.push(h("button", {
-          cls: "btn mini", type: "button", text: "Release",
+          cls: "btn mini", type: "button", text: "Release", disabled: READ_ONLY,
           on: { click: function () { bulkIsolate(false); } }
         }));
       }
@@ -4429,7 +4563,7 @@
       }
     });
 
-    if (READ_ONLY) [bulkAckBtn, ackAllBtn, clearResolvedBtn].forEach(function (button) { button.disabled = true; button.title = "Read-only access"; });
+    if (READ_ONLY) [bulkAckBtn, ackAllBtn, clearResolvedBtn].filter(Boolean).forEach(function (button) { button.disabled = true; button.title = "Read-only access"; });
     var filterBar = h("div", { cls: "traffic-filter-bar" },
       h("div", { cls: "traffic-filter-group", role: "group", "aria-label": "Alert filters" }, unackBtn, heldBtn, huntBtn, sevBtns),
       h("div", { cls: "actions" }, searchInput, bulkAckBtn, ackAllBtn, clearResolvedBtn));
@@ -4518,21 +4652,21 @@
             }
           }));
 
+      function inspectAlert() {
+        state.expandedAlertId = isExpanded ? "" : a.id;
+        renderBody();
+        restoreFocus(document.querySelector(isExpanded ? ".alert-inspect[data-key=" + CSS.escape("finding-" + a.id) + "]" : ".alert-detail"));
+      }
       var tr = h("tr", {
         cls: "row alert-row-interactive" + (isSelected ? " selected" : ""),
-        on: {
-          click: function () {
-            state.expandedAlertId = isExpanded ? "" : a.id;
-            renderBody();
-          }
-        }
+        on: { click: inspectAlert }
       },
         h("td", {}, rowCheckbox),
         h("td", {}, stamp(parseTime(a.timestamp))),
         h("td", {}, h("span", { cls: "st", "data-state": (a.severity || "LOW").toLowerCase() === "critical" ? "crit" : (a.severity === "HIGH" ? "warn" : "idle"), text: a.severity || "LOW" })),
         h("td", {}, h("span", { cls: "host", text: a.hostname || a.endpoint_id || "—" })),
         h("td", { cls: "alert-finding" },
-          h("button", {cls:"alert-inspect", type:"button", "aria-expanded":String(isExpanded), text: a.title || a.description || "Inspect alert", on:{click:function(e){e.stopPropagation();state.expandedAlertId=isExpanded?"":a.id;renderBody();}}}),
+          h("button", {cls:"alert-inspect", type:"button", "data-key":"finding-" + a.id, "aria-expanded":String(isExpanded), text: a.title || a.description || "Inspect alert", on:{click:function(e){e.stopPropagation();inspectAlert();}}}),
           h("div", { cls: "dim-3 u-t2" },
             h("span", { text: (a.anomaly_type || "").replace(/_/g, " ").toLowerCase() }),
             a.technique ? h("span", { text: " " + a.technique }) : null,
@@ -4553,28 +4687,19 @@
           h("div", { cls: "alert-exp-grid" },
             h("div", { cls: "alert-exp-box" }, h("div", { cls: "alert-exp-label", text: "Endpoint ID" }), h("div", { cls: "alert-exp-val", text: a.endpoint_id || "—" })),
             h("div", { cls: "alert-exp-box" }, h("div", { cls: "alert-exp-label", text: "Process Path" }), h("div", { cls: "alert-exp-val", text: a.process_path || "—" })),
-            h("div", { cls: "alert-exp-box" }, h("div", { cls: "alert-exp-label", text: "Target Destination" }), h("div", { cls: "alert-exp-val", text: (a.dst_ip || "—") + ":" + (a.dst_port || 0) })),
+            h("div", { cls: "alert-exp-box" }, h("div", { cls: "alert-exp-label", text: "Target Destination" }), h("div", { cls: "alert-exp-val", text: (a.dst_ip || "—") + (a.dst_port ? ":" + a.dst_port : "") })),
             h("div", { cls: "alert-exp-box" }, h("div", { cls: "alert-exp-label", text: "Diagnostic Details" }), h("div", { cls: "alert-exp-val", text: a.details || "None" }))),
           evidencePanel(a),
+          alertResponse(a),
           verdictPanel(a),
           h("div", { cls: "actions pad-y" },
-            h("button", {
-              cls: "btn mini btn-crit", type: "button", text: "Isolate Endpoint (" + (a.hostname || a.endpoint_id) + ")",
-              on: {
-                click: function (e) {
-                  e.stopPropagation();
-                  var ast = assetForAlert(a);
-                  if (ast) setIsolation(ast, true);
-                  else toast("No asset row for " + (a.hostname || a.endpoint_id || "this alert"), "warn");
-                }
-              }
-            }),
             h("button", {
               cls: "btn mini", type: "button", text: "Copy Alert ID",
               on: { click: function (e) { e.stopPropagation(); copyText(a.id); toast("Copied alert ID", "ok"); } }
             })));
 
-        selectedAlertDetail = h("aside", {cls:"alert-detail", "aria-label":"Selected alert evidence"}, expBox);
+        selectedAlertDetail = h("aside", {cls:"alert-detail", tabindex:"-1", "aria-label":"Selected alert evidence"}, expBox,
+          h("button", {cls:"btn mini", type:"button", text:"Back to finding", on:{click:inspectAlert}}));
       }
     });
 
@@ -5102,6 +5227,10 @@
   }
 
   function restoreFocus(el) {
+    // Polling may have replaced the opener while the sheet was active.
+    if (el && !el.isConnected && el.dataset && el.dataset.key) {
+      el = document.querySelector("[data-key=" + CSS.escape(el.dataset.key) + "]");
+    }
     if (el && typeof el.focus === "function" && document.contains(el)) {
       try { el.focus(); } catch (e) {}
     }
@@ -5977,21 +6106,22 @@
     var uncovered = arrayOf(res.uncovered);
     var observed = arrayOf(res.observed);
 
-    var body = h("div", { cls: "card-body stack" });
-
-    var applied = (res.readiness || {}).last_applied;
-    if (applied) {
-      body.appendChild(h("p", { cls: "note note-crit", role: "alert", text: "From the agent: " + applied,
-        title: "Reported " + (res.readiness.reported_at || "at an unknown time") }));
+    var body = h("div", { cls: "card-body stack" }, isolationEvidence(asset.endpoint));
+    if (info.error) {
+      body.appendChild(h("p", { cls: "note note-warn", text: "Baseline unavailable. " + info.error }));
+      return card("If isolated", body, body.querySelector("button") ? null : [retryIsolation(asset.endpoint)], true);
     }
+
     if (info.blocker) body.appendChild(h("p", { cls: "note note-crit", role: "alert", text: info.blocker }));
     else if (info.warning) body.appendChild(h("p", { cls: "note note-warn", role: "alert", text: info.warning }));
-    else if (!applied) body.appendChild(h("p", { cls: "note note-ok", text: "This host reported that it can still be released after an isolation, and the baseline covers everything it is using." }));
+    else if (info.ready && res.readiness_reported && res.readiness && !res.readiness.last_applied) {
+      body.appendChild(h("p", { cls: "pending", text: "Readiness checks passed at " + stampText(parseTime(res.readiness.reported_at)) + "." }));
+    }
 
-    body.appendChild(simpleTable(["Permitted", "Destination", "Wire"], wireRows(info.wire, info.always_permitted)));
+    body.appendChild(stackOnPhone(simpleTable(["Permitted", "Destination", "Wire"], wireRows(info.wire, info.always_permitted))));
 
     if (observed.length) {
-      body.appendChild(simpleTable(["Observed", "Destination", "Covered"], observed.map(function (o) {
+      body.appendChild(stackOnPhone(simpleTable(["Observed", "Destination", "Covered"], observed.map(function (o) {
         var miss = uncovered.some(function (u) { return u.service === o.service && u.destination === o.destination; });
         return [
           h("span", { text: o.service }),
@@ -6000,7 +6130,7 @@
             icon(miss ? "g-quarantine" : "g-online", true),
             h("span", { text: miss ? "Not covered" : "Covered" }))
         ];
-      })));
+      }))));
     } else {
       body.appendChild(emptyBox("This host has not reported which services it uses."));
     }
@@ -7576,7 +7706,7 @@
       ),
       h("div", { cls: "form-row" },
         h("span", { cls: "dim-2", text: "Platform: " }), h("b", { text: ep.os || "Linux" }),
-        h("span", { cls: "dim-2", text: " \u00b7 Isolation: " }), chip(asset.isolated ? "crit" : "ok", asset.isolated ? "ISOLATED" : "Online")
+        h("span", { cls: "dim-2", text: " \u00b7 Isolation: " }), isolationEvidence(ep)
       ),
       h("p", { cls: "pending", text: "The hub signs this collection for this host. The agent checks the signature, collects forensic telemetry in-process, validates size bounds, computes SHA-256 digests, and generates an Ed25519-signed canonical manifest." }),
       h("div", { cls: "form-row stack-s" },
@@ -8421,10 +8551,9 @@
         state.profilesByEndpoint[epID] = arrayOf(d);
         if (state.routeKey) renderRoute();
       }).catch(function () { /* the card degrades to "nothing recorded yet" */ });
-      request("/api/v1/baseline/endpoint?endpoint_id=" + encodeURIComponent(epID)).then(function (d) {
-        state.baselineByEndpoint[epID] = d || {};
-        if (state.routeKey) renderRoute();
-      }).catch(function () { /* the card degrades to the loading line */ });
+      readBaseline(epID).catch(function () { /* The card shows the read error. */ }).then(function () {
+        if (state.routeKey === key) renderRoute();
+      });
       if (!state.baselineServices.length) {
         request("/api/v1/baseline/catalogue").then(function (d) {
           state.baselineServices = arrayOf(d && d.services);
@@ -10046,9 +10175,6 @@
         fact("Scripts", h("span", {}, t.host_authority ? chip("info", "Host-locked") : null, t.host_authority ? " " : "", lockScriptsText(t))),
         allow.length ? fact("Always allowed", allow.length + (allow.length === 1 ? " package is" : " packages are") + " allowed to run on this machine: " + allow.map(function (a) { return a.name; }).join(", ") + ".") : [],
         fact("Last refusal", t.refused ? h("span", {}, t.refused, refusedAt ? h("span", { cls: "dim-2", text: " · " + ago(refusedAt) + " ago" }) : null) : "Nothing refused that it remembers."),
-        fact("Isolation", t.disagrees
-          ? h("span", {}, chip("crit", "Hub and agent disagree"), " The hub says " + (t.hub_isolated ? "isolated" : "not isolated") + "; the agent says " + (t.agent_isolated ? "isolated" : "not isolated") + (t.isolation_source ? " (" + t.isolation_source + ")" : "") + ".")
-          : (t.agent_isolated ? "Isolated" : "Not isolated") + ", and the hub agrees."),
         fact("Permission profile", profileControls(asset, t)),
         t.reported_at ? fact("Reported", stamp(parseTime(t.reported_at))) : []);
     }
@@ -10089,7 +10215,7 @@
   function openRetireSheet(asset) {
     openReasonSheet({ title: "Retire " + asset.name, danger: true, label: "Retire",
       why: asset.name + " leaves the fleet and is no longer watched. Its agent loses its credentials, so bringing it back means installing the agent again. Its telemetry and history stay." +
-        (asset.isolated ? " It is isolated now: retiring drops the hub's record of that, and the hub can't release it afterward." : ""),
+        (asset.isolated ? " The hub requests isolation. Retiring drops that record, and the hub can't release it afterward." : ""),
       send: function (why) { return request("/api/v1/endpoints/retire", "POST", { endpoint_id: asset.endpoint.id, reason: why }); },
       done: function () { closeRoute(); toast(asset.name + " retired", "ok"); refresh(); } });
   }
@@ -10172,6 +10298,7 @@
         h("button", { cls: "btn", type: "button", text: "Rescan", on: { click: function () { rescan(asset); } } }),
         more);
     }
+    var trust = lockRow(ep.id);
     var live = liveTerminalsFor(ep);
     var term = live.length
       ? h("button", { cls: "btn", type: "button", text: "Reattach terminal", on: { click: function () { reattachTerminal(live[0]); } } })
@@ -10192,8 +10319,11 @@
         on: { click: function () { state.routeTab = "maintenance"; renderRoute(); } } }) : null,
       modeBtn,
       asset.isolated
-        ? h("button", { cls: "btn", type: "button", text: "Release", on: { click: function () { setIsolation(asset, false); } } })
-        : h("button", { cls: "btn", "data-danger": "true", type: "button", text: "Isolate", on: { click: function () { setIsolation(asset, true); } } }),
+        ? h("button", { cls: "btn", type: "button", text: "Release", "data-key": "release-host-" + ep.id, disabled: READ_ONLY, on: { click: function () { setIsolation(asset, false); } } })
+        : h("button", { cls: "btn", "data-danger": "true", type: "button", text: "Isolate", "data-key": "isolate-host-" + ep.id, disabled: READ_ONLY, on: { click: function () { setIsolation(asset, true); } } }),
+      !asset.isolated && trust && trust.agent_isolated && trust.isolation_source !== "local"
+        ? h("button", { cls: "btn", type: "button", text: "Request release", disabled: READ_ONLY,
+          on: { click: function () { setIsolation(asset, false); } } }) : null,
       more);
   }
 
@@ -10238,6 +10368,7 @@
       ep && ep.role_tag ? fact("Role tag", ep.role_tag) : [],
       ep ? fact("Endpoint id", h("span", { cls: "mono dim-2", text: ep.id })) : []);
     var factsCard = card("Facts", h("div", { cls: "card-body" },
+      ep ? isolationEvidence(ep) : null,
       h("dl", { cls: "kv kv-2" }, facts),
       ep ? null : h("p", { cls: "dim-2 u-mt1", text: "No agent on this asset. It is on the deployment worklist." })), null, true);
 
@@ -10475,24 +10606,24 @@
   function evidencePanel(a) {
     if (!a.evidence) return null;
     var ev;
-    try { ev = JSON.parse(a.evidence); } catch (e) { return null; }
+    try { ev = JSON.parse(a.evidence); } catch (e) { return h("p", { cls: "pending", text: "Could not read the detector evidence." }); }
     if (!ev || ev.kind !== "beacon") return null;
 
-    var score = Number(ev.score) || 0;
-    var threshold = Number(ev.threshold) || 0;
-    var over = threshold > 0 ? score / threshold : 0;
+    var score = ev.score;
+    var threshold = ev.threshold;
+    var over = Number.isFinite(score) && Number.isFinite(threshold) && threshold > 0 ? score / threshold : null;
 
-    function pct(v) { return v === undefined || v === null ? "\u2014" : (Number(v) * 100).toFixed(0) + "%"; }
-    function secs(v) { return v === undefined || v === null ? "\u2014" : Number(v).toFixed(1) + "s"; }
+    function pct(v) { return Number.isFinite(v) ? (v * 100).toFixed(0) + "%" : "—"; }
+    function secs(v) { return Number.isFinite(v) ? v.toFixed(1) + "s" : "—"; }
 
     var facts = [
-      ["Beacon score", score.toFixed(2) + " of " + threshold.toFixed(2) + " needed"],
+      ["Beacon score", (Number.isFinite(score) ? score.toFixed(2) : "—") + " of " + (Number.isFinite(threshold) ? threshold.toFixed(2) : "—") + " needed"],
       ["Regularity", pct(ev.regularity)],
       ["Consistency", pct(ev.consistency)],
       ["Uniformity", pct(ev.uniformity)],
       ["Mean interval", secs(ev.mean_interval)],
       ["Jitter", secs(ev.std_dev) + " (" + pct(ev.coef_variation) + ")"],
-      ["Check-ins", String(ev.samples || 0) + " over " + Math.round(Number(ev.span_minutes) || 0) + " min"],
+      ["Check-ins", (Number.isFinite(ev.samples) ? ev.samples : "—") + " over " + (Number.isFinite(ev.span_minutes) ? Math.round(ev.span_minutes) : "—") + " min"],
       ["Payload variation", ev.size_variation === undefined ? "not reported by the agent" : pct(ev.size_variation)]
     ];
 
@@ -10500,13 +10631,29 @@
       h("div", { cls: "card-sub" },
         document.createTextNode("Detector evidence "),
         chip(over >= 1.2 ? "crit" : over >= 1 ? "warn" : "idle",
-          over >= 1 ? (over).toFixed(2) + "\u00d7 threshold" : "below threshold")),
+          over === null ? "Comparison unavailable" : over >= 1 ? (over).toFixed(2) + "\u00d7 threshold" : "below threshold")),
       h("div", { cls: "alert-exp-grid" },
         facts.map(function (f) {
           return h("div", { cls: "alert-exp-box" },
             h("div", { cls: "alert-exp-label", text: f[0] }),
             h("div", { cls: "alert-exp-val", text: f[1] }));
         })));
+  }
+
+  function alertResponse(a) {
+    var asset = assetForAlert(a);
+    if (!asset) {
+      var failed = (resources["/api/v1/assets"] || {}).error || (resources["/api/v1/endpoints"] || {}).error;
+      return h("p", { cls: "pending", text: failed ? "Could not load the host. " + failed.message :
+        !state.assetsLoaded ? "Waiting for the asset list." : "No matching enrolled host for this finding. Verify the endpoint and client in Assets." });
+    }
+    return h("div", { cls: "stack-s" },
+      isolationEvidence(asset.endpoint),
+      h("div", { cls: "actions" },
+        h("button", { cls: "btn mini", type: "button", text: "Open asset", "data-key": "open-" + a.id,
+          on: { click: function () { closeDrawer(); openRoute(asset.key); } } }),
+        asset.isolated ? null : h("button", { cls: "btn mini btn-crit", type: "button", text: "Isolate host",
+          "data-key": "isolate-" + a.id, disabled: READ_ONLY, on: { click: function () { setIsolation(asset, true); } } })));
   }
 
   function alertCardNode(a, compact) {
@@ -10521,29 +10668,10 @@
         h("div", { cls: "desc", text: a.description || "" }),
         a.details ? h("div", { cls: "meta", text: a.details }) : null,
         compact ? null : evidencePanel(a),
+        compact ? null : alertResponse(a),
         compact ? null : h("div", { cls: "acts" },
           h("button", {
-            cls: "mini", type: "button", text: "Open asset",
-            on: {
-              click: function () {
-                var asset = assetForAlert(a);
-                if (asset) { closeDrawer(); openRoute(asset.key); }
-                else toast("No asset row for " + (a.hostname || a.endpoint_id), "warn");
-              }
-            }
-          }),
-          h("button", {
-            cls: "mini", type: "button", "data-danger": "true", text: "Isolate host",
-            on: {
-              click: function () {
-                var asset = assetForAlert(a);
-                if (asset) setIsolation(asset, true);
-                else toast("No agented asset for " + (a.hostname || a.endpoint_id), "warn");
-              }
-            }
-          }),
-          h("button", {
-            cls: "mini", type: "button", text: "Acknowledge",
+            cls: "mini", type: "button", text: "Acknowledge", disabled: READ_ONLY,
             on: {
               click: function () {
                 request("/api/v1/anomalies/acknowledge", "POST", { id: a.id })
@@ -11159,11 +11287,12 @@
     }
 
     if (refocus && !view.contains(refocus)) {
-      refocus = Array.prototype.find.call(view.querySelectorAll("button, input, a"), function (el) {
+      refocus = Array.prototype.find.call(view.querySelectorAll("button, input, a, .alert-detail"), function (el) {
         if (focusKey) return el.getAttribute("data-key") === focusKey;
         return focusTitle ? el.getAttribute("title") === focusTitle : focusLabel && el.getAttribute("aria-label") === focusLabel;
       });
     }
+    if (!refocus && focusKey === "isolate-" + state.expandedAlertId) refocus = view.querySelector(".alert-detail");
     if (refocus && view.contains(refocus) && document.activeElement !== refocus) {
       try {
         refocus.focus();
@@ -11322,12 +11451,13 @@
       /* Lock levels and remote access are optional reads: an older hub or a
          role that may not read them leaves the cards saying so. */
       request("/api/v1/fleet/trust").then(function (d) {
-        var by = {};
-        arrayOf(d && d.endpoints).forEach(function (r) { by[r.endpoint_id] = r; });
+        if (!d || !Array.isArray(d.endpoints)) throw new Error("Missing fleet trust data.");
+        var by = Object.create(null);
+        d.endpoints.forEach(function (r) { by[r.endpoint_id] = r; });
         state.fleetTrust = by; state.fleetTrustError = "";
       }).catch(function (e) {
         state.fleetTrustError = (e && e.message) || "request failed";
-        if (resources["/api/v1/fleet/trust"]) delete resources["/api/v1/fleet/trust"].error;
+        state.fleetTrust = null;
       }),
       request("/api/v1/remote-access/settings").then(function (d) {
         var by = {};
@@ -11446,8 +11576,7 @@
     if (state.routeKey && state.assetByKey[state.routeKey] && state.assetByKey[state.routeKey].endpoint) {
       loadHostScope(state.routeKey);
       var openEp = state.assetByKey[state.routeKey].endpoint.id;
-      jobs.push(request("/api/v1/baseline/endpoint?endpoint_id=" + encodeURIComponent(openEp))
-        .then(function (d) { state.baselineByEndpoint[openEp] = d || {}; }));
+      jobs.push(readBaseline(openEp));
       if (!state.baselineServices.length) {
         jobs.push(request("/api/v1/baseline/catalogue").then(function (d) { state.baselineServices = arrayOf(d && d.services); }));
       }

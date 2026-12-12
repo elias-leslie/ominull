@@ -1694,7 +1694,7 @@ p.pending {
   padding: var(--s-4);
   display: grid;
   gap: var(--s-3);
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   align-content: start;
 }
 
@@ -2203,6 +2203,16 @@ input[type="url"] {
 }
 
 /* ------------------------------------------------------ isolation baseline */
+.isolation-evidence,
+.sheet-isolation .sheet-head h2 {
+  overflow-wrap: anywhere;
+}
+
+.sheet-isolation .sheet-foot {
+  flex-wrap: wrap;
+}
+
+.sheet-isolation .tbl-stack td { overflow-wrap: anywhere; }
 
 .note {
   font-size: var(--t-2);
@@ -3080,7 +3090,7 @@ input[type="url"] {
 
 .alert-exp-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
   gap: var(--s-2);
 }
 
