@@ -188,6 +188,26 @@ static void test_ip(void) {
     expect("172.32 is public", Trust_PublicAddress("172.32.0.1"));
 }
 
+static void test_bootstrap_clock(int64_t now) {
+    make_dir();
+    init();
+    Trust_Bootstrap(&T, false, NULL, 0, NULL, 0, NULL, 0, now + 10800);
+    init();
+    beat(now, NULL, NULL, NULL, 0);
+    init();
+    expect("clock sync repairs untouched bootstrap marks on disk",
+           T.state.iso_seen == now && T.state.iso_at == now && T.state.mesh_seen == now && !T.state.isolated);
+
+    Trust_Bootstrap(&T, false, NULL, 0, NULL, 0, NULL, 0, now + 10800);
+    int64_t mark = ++T.state.iso_seen;
+    beat(now, NULL, NULL, NULL, 0);
+    expect("clock sync never lowers a processed grant", T.state.iso_seen == mark);
+    Trust_Bootstrap(&T, true, NULL, 0, NULL, 0, NULL, 0, now + 10800);
+    beat(now, NULL, NULL, NULL, 0);
+    expect("clock sync preserves existing isolation", T.state.isolated && T.state.iso_seen > now);
+    remove_dir();
+}
+
 static void test_pinning_and_bootstrap(int64_t now) {
     printf("[*] key pinning and one-time bootstrap\n");
     init();
@@ -747,6 +767,7 @@ int main(void) {
     int64_t now = FX_T0 + 100;
     test_versions();
     test_ip();
+    test_bootstrap_clock(now);
     make_dir();
     test_pinning_and_bootstrap(now);
     test_manifest(now);

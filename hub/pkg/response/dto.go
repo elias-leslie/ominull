@@ -119,6 +119,8 @@ func (g *EndpointGrant) CanonicalDigest() [32]byte {
 	return sha256.Sum256(g.CanonicalBytes())
 }
 
+const GrantClockSkewSeconds = 60 // TRUST_SKEW_SECONDS in the agent
+
 // Verify checks the signature against the provided tenant response Ed25519 public key.
 func (g *EndpointGrant) Verify(pubKey ed25519.PublicKey, now time.Time) error {
 	if err := g.checkVersion(); err != nil {
@@ -131,10 +133,10 @@ func (g *EndpointGrant) Verify(pubKey ed25519.PublicKey, now time.Time) error {
 		return errors.New("invalid grant timestamp window")
 	}
 	nowSec := now.Unix()
-	if nowSec < g.IssuedAt-60 { // allow 60s clock skew
+	if nowSec < g.IssuedAt-GrantClockSkewSeconds {
 		return errors.New("grant not yet valid")
 	}
-	if nowSec > g.ExpiresAt+60 {
+	if nowSec > g.ExpiresAt+GrantClockSkewSeconds {
 		return errors.New("grant has expired")
 	}
 

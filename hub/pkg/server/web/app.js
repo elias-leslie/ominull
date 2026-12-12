@@ -2130,6 +2130,7 @@
     }
     if (pending && !status.stale && !status.offline) detail += " Waiting for a newer agent report.";
     if (ep.monitor_only) detail += " Monitor only. The hub refuses isolation.";
+    if (t && t.isolation_clock_ahead) detail += " The agent reported an isolation timestamp ahead of the hub. Synchronize both clocks and check the next report before relying on isolation or release.";
     if (t && t.refused && (pending || t.disagrees)) detail += " Last agent refusal" + (t.refused_at ? " at " + stampText(new Date(t.refused_at * 1000)) : "") + " · " + t.refused;
     var readiness = status.readiness;
     return h("div", { cls: "isolation-evidence", role: "status" },

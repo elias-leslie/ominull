@@ -78,6 +78,13 @@ func (s *Server) checkSetupTelemetry(ctx context.Context) diagnostics.Result {
 		pending = failed("A native agent has checked in. No recent connection with a peer address was found.", "Open a website on that machine, then run the checks again. If traffic stays empty, check the agent’s collectors.")
 		pending.Evidence = ep.ID + " · " + identity
 		if observed.IsZero() {
+			s.trust.mu.Lock()
+			seen, ok := s.trust.reports[ep.ID]
+			s.trust.mu.Unlock()
+			if ok && !seen.at.Before(since) && seen.isolationClockAhead() {
+				pending = diag("telemetry", title, diagnostics.Fail, "The agent reported an isolation timestamp ahead of the hub. Traffic may also be dated in the future.",
+					pending.Evidence, "Synchronize both clocks, then generate fresh traffic and verify the next report.")
+			}
 			continue
 		}
 		return diag("telemetry", title, diagnostics.Pass, "The hub stored a recent connection from a reporting native agent.",

@@ -41,6 +41,15 @@ func TestSetupTelemetryFindsCurrentPeerEvidence(t *testing.T) {
 	if got := srv.checkSetupTelemetry(t.Context()); got.State != diagnostics.Fail {
 		t.Fatalf("an earlier enrollment supplied proof: %+v", got)
 	}
+	report := trustReportSeen{at: now}
+	report.report.IsoSeen = now.Add(3 * time.Hour).Unix()
+	srv.trust.mu.Lock()
+	srv.trust.init()
+	srv.trust.reports[ep.ID] = report
+	srv.trust.mu.Unlock()
+	if got := srv.checkSetupTelemetry(t.Context()); got.State != diagnostics.Fail || !strings.Contains(got.Summary, "ahead") {
+		t.Fatalf("missing clock diagnosis: %+v", got)
+	}
 
 	at := since.Add(time.Second)
 	if err := store.InsertEvent(sample(at, peer)); err != nil {

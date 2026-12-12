@@ -51,6 +51,10 @@ type trustReportSeen struct {
 	at     time.Time
 }
 
+func (s trustReportSeen) isolationClockAhead() bool {
+	return s.report.IsoSeen > s.at.Unix()+response.GrantClockSkewSeconds
+}
+
 type agentTrustCache struct {
 	mu        sync.Mutex
 	keys      map[string]*response.TrustKeys
@@ -885,6 +889,7 @@ type fleetTrustRow struct {
 	HubIsolated     bool                       `json:"hub_isolated"`
 	AgentIsolated   *bool                      `json:"agent_isolated,omitempty"`
 	IsolationSource string                     `json:"isolation_source,omitempty"`
+	ClockAhead      bool                       `json:"isolation_clock_ahead,omitempty"`
 	Disagrees       bool                       `json:"disagrees,omitempty"`
 	Refused         string                     `json:"refused,omitempty"`
 	RefusedAt       int64                      `json:"refused_at,omitempty"`
@@ -962,6 +967,7 @@ func (s *Server) handleFleetTrust(w http.ResponseWriter, r *http.Request) {
 			iso := rep.Isolated
 			row.AgentIsolated = &iso
 			row.IsolationSource = rep.IsolationSource
+			row.ClockAhead = seen.isolationClockAhead()
 			row.Disagrees = iso != ep.IsIsolated
 			row.Refused, row.RefusedAt = rep.Refused, rep.RefusedAt
 			row.ReportedAt = seen.at.UTC().Format(time.RFC3339)

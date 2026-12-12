@@ -1759,6 +1759,16 @@ static inline void Trust_Bootstrap(TrustContext* t, bool isolated, char allow[][
  * enforcement state changed. */
 static inline bool Trust_ProcessHeartbeat(TrustContext* t, const char* resp, size_t len, int64_t now) {
     if (!resp || !len) return false;
+    /* A fast clock at first boot can put both marks hours ahead after sync.
+     * Only an untouched, unrestricted bootstrap has three identical marks
+     * and no grant. Never rewind an accepted or refused grant. */
+    TrustState* s = &t->state;
+    if (s->exists && !s->isolated && !s->meshCount && !s->iso_grant[0] && strcmp(s->source, "none") == 0 &&
+        s->iso_at == s->iso_seen && s->iso_at == s->mesh_seen && s->iso_at > now + TRUST_SKEW_SECONDS) {
+        int64_t old = s->iso_at;
+        s->iso_at = s->iso_seen = s->mesh_seen = now;
+        if (!Trust_SaveState(t)) s->iso_at = s->iso_seen = s->mesh_seen = old;
+    }
     const char* end = resp + len;
     const char *v, *ve;
     if (TJ_Member(resp, end, "trust", &v, &ve) == 1) Trust_PinKeys(t, v, ve, now);
