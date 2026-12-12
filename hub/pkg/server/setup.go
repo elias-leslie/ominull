@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -143,7 +144,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(setupGateDocument(gateNonce, s.agentVersion))
+	_, _ = w.Write(setupGateDocument(gateNonce, s.agentVersion, ""))
 }
 
 // handleSetupSession exchanges the local setup token for a session. The token comes
@@ -174,12 +175,21 @@ func (s *Server) handleSetupSession(w http.ResponseWriter, r *http.Request) {
 	tokenPath := s.setupTokenPath
 	s.setupMu.Unlock()
 	ok, err := setup.Consume(tokenPath, token)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "setup token could not be checked")
-		return
-	}
-	if !ok {
-		writeJSONError(w, http.StatusUnauthorized, "invalid or already used setup token")
+	if err != nil || !ok {
+		status, message := http.StatusUnauthorized, "Invalid or used token. Run sudo ominullctl setup-token --rotate on the hub."
+		if err != nil {
+			status, message = http.StatusInternalServerError, "Check that the hub service can read and clear the setup token file."
+		}
+		if strings.Contains(r.Header.Get("Accept"), "text/html") {
+			nonce := newCSPNonce()
+			setConsoleSecurityHeaders(w, nonce)
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(status)
+			_, _ = w.Write(setupGateDocument(nonce, s.agentVersion, message))
+		} else {
+			writeJSONError(w, status, message)
+		}
 		return
 	}
 	if err := s.createSetupSession(w, r); err != nil {
@@ -208,6 +218,12 @@ func (s *Server) setupOrAuthMiddleware(next http.HandlerFunc) http.HandlerFunc {
 		}
 		if _, ok := s.setupSessionFromRequest(r); ok && r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeJSONError(w, http.StatusForbidden, "missing or invalid CSRF token")
+			return
+		}
+		if r.Method == http.MethodPost {
+			// Saving setup can grant administrator access. A normal tenant
+			// credential must never stand in for a local recovery session.
+			s.authMiddleware(requireAdmin(next))(w, r)
 			return
 		}
 		s.authMiddleware(next)(w, r)
@@ -251,64 +267,20 @@ func (s *Server) handleSetupApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Configuration = req.Configuration.Normalized()
-	if err := req.Configuration.Validate(); err != nil {
+	req.Configuration.ApplyOnStartup = os.Getenv("OMINULL_SETUP_DIR") != ""
+	req.Configuration.SetupComplete = s.setupIsComplete()
+	if req.Configuration.OIDCIssuer == "" && strings.TrimSpace(req.OIDCClientSecret) != "" {
+		writeJSONError(w, http.StatusBadRequest, "Enter the OpenID Connect issuer or clear the client secret.")
+		return
+	}
+	if err := validateSetup(&req.Configuration); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	previousConfiguration := s.setupConfiguration()
 	email := strings.ToLower(strings.TrimSpace(req.LocalAdminEmail))
 	if email == "" || !strings.Contains(email, "@") {
-		writeJSONError(w, http.StatusBadRequest, "local_admin_email is required")
-		return
-	}
-	if err := s.store.UpsertOperator(email, "admin", "local-setup"); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "local administrator could not be saved: "+err.Error())
-		return
-	}
-	encoded, err := json.Marshal(req.Configuration)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "configuration could not be encoded")
-		return
-	}
-	if err := s.store.SetSetting("setup.configuration", string(encoded)); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "configuration could not be saved")
-		return
-	}
-	if err := s.store.SetSetting("setup.network_mode", req.Configuration.NetworkMode); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "network mode could not be saved")
-		return
-	}
-	if req.Configuration.ConsoleHostname != "" {
-		if err := s.store.SetSetting("setup.console_hostname", req.Configuration.ConsoleHostname); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "console hostname could not be saved")
-			return
-		}
-	}
-	if req.Configuration.OIDCIssuer != "" {
-		if err := s.store.SetSetting("oidc.issuer", req.Configuration.OIDCIssuer); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "OIDC configuration could not be saved")
-			return
-		}
-		if err := s.store.SetSetting("oidc.client_id", req.Configuration.OIDCClientID); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "OIDC client could not be saved")
-			return
-		}
-		if err := s.store.SetSetting("oidc.redirect_url", req.Configuration.OIDCRedirectURL); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "OIDC redirect URL could not be saved")
-			return
-		}
-	} else {
-		for _, key := range []string{"oidc.issuer", "oidc.client_id", "oidc.redirect_url"} {
-			if err := s.store.SetSetting(key, ""); err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "OIDC configuration could not be cleared")
-				return
-			}
-		}
-	}
-	if req.Configuration.Cloudflare {
-		_ = s.store.SetSetting("cloudflare.adapter", "tunnel-access-guided")
-	} else if err := s.store.SetSetting("cloudflare.adapter", ""); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Cloudflare adapter state could not be cleared")
+		writeJSONError(w, http.StatusBadRequest, "Enter the administrator email in Network.")
 		return
 	}
 	s.setupMu.Lock()
@@ -317,10 +289,12 @@ func (s *Server) handleSetupApply(w http.ResponseWriter, r *http.Request) {
 	restartRequired := configPath != "" && (!s.setupRuntimeMatches(req.Configuration) ||
 		!strings.EqualFold(previousConfiguration.TLSMode, req.Configuration.TLSMode))
 	if configPath != "" {
-		contents := req.Configuration.Environment(dbPath, adminPath, binaryDir, s.setupTokenPath)
-		if err := configuration.WriteEnvironmentAtomic(configPath, contents); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "package configuration could not be written")
-			return
+		if !req.Configuration.ApplyOnStartup {
+			contents := req.Configuration.Environment(dbPath, adminPath, binaryDir, s.setupTokenPath)
+			if err := configuration.WriteEnvironmentAtomic(configPath, contents); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "Could not write the hub configuration. Check the service account’s access to the configuration directory.")
+				return
+			}
 		}
 		if strings.TrimSpace(req.OIDCClientSecret) != "" {
 			secretPath := filepath.Join(filepath.Dir(configPath), "oidc-client.secret")
@@ -336,8 +310,73 @@ func (s *Server) handleSetupApply(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if err := s.store.UpsertOperator(email, "admin", "local-setup"); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "local administrator could not be saved: "+err.Error())
+		return
+	}
+	adapter := ""
+	if req.Configuration.Cloudflare {
+		adapter = "tunnel-access-guided"
+	}
+	for key, value := range map[string]string{
+		"setup.network_mode":     req.Configuration.NetworkMode,
+		"setup.console_hostname": req.Configuration.ConsoleHostname,
+		"oidc.issuer":            req.Configuration.OIDCIssuer,
+		"oidc.client_id":         req.Configuration.OIDCClientID,
+		"oidc.redirect_url":      req.Configuration.OIDCRedirectURL,
+		"cloudflare.adapter":     adapter,
+	} {
+		if err := s.store.SetSetting(key, value); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "Could not save "+key+". Check the hub database and disk space.")
+			return
+		}
+	}
+	// This is the package startup record. Publish it only after the files,
+	// operator and supporting settings have all been saved successfully.
+	encoded, err := json.Marshal(req.Configuration)
+	if err != nil || s.store.SetSetting("setup.configuration", string(encoded)) != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Could not save startup settings. Check the hub database and disk space.")
+		return
+	}
 	s.audit(r, "SETUP_APPLIED", "setup", "Saved first-run network, TLS, identity, and optional Cloudflare adapter configuration")
 	writeJSON(w, http.StatusOK, map[string]interface{}{"status": "saved", "restart_required": restartRequired})
+}
+
+func validateSetup(cfg *configuration.Config) error {
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	if cfg.ConsoleURL == "" || cfg.AgentURL == "" {
+		return errors.New("Enter the console URL and the HTTPS agent URL in Network.")
+	}
+	console, _ := url.Parse(cfg.ConsoleURL)
+	agent, _ := url.Parse(cfg.AgentURL)
+	if cfg.ConsoleHostname != "" && !strings.EqualFold(cfg.ConsoleHostname, console.Hostname()) {
+		return errors.New("Use the console URL’s hostname for the console hostname.")
+	}
+	cfg.AccessTeam = strings.TrimSpace(cfg.AccessTeam)
+	cfg.AccessAudience = strings.TrimSpace(cfg.AccessAudience)
+	if (cfg.AccessTeam == "") != (cfg.AccessAudience == "") || (cfg.Cloudflare && cfg.AccessTeam == "") {
+		return errors.New("Enter both the Cloudflare Access team and application audience.")
+	}
+	for _, value := range append([]string{cfg.AccessTeam, cfg.AccessAudience, cfg.ConsoleTLSListen, cfg.ConsoleTLSCertFile, cfg.ConsoleTLSKeyFile, cfg.TLSCertFile, cfg.TLSKeyFile}, cfg.TLSHosts...) {
+		if strings.ContainsAny(value, "\r\n\x00") {
+			return errors.New("Use a single line for each certificate, listener and Access setting.")
+		}
+	}
+	for _, pair := range [][2]string{{cfg.TLSCertFile, cfg.TLSKeyFile}, {cfg.ConsoleTLSCertFile, cfg.ConsoleTLSKeyFile}} {
+		if pair[0] != "" || pair[1] != "" {
+			if _, err := tls.LoadX509KeyPair(pair[0], pair[1]); err != nil {
+				return errors.New("Check that the certificate and key match and the hub service can read both files.")
+			}
+		}
+	}
+	// hubSANs already includes the console name. The agent may have its
+	// own DNS name, which must also be on the certificate actually served.
+	if cfg.TLSMode == "self-issued" && !strings.EqualFold(agent.Hostname(), console.Hostname()) && !slices.Contains(cfg.TLSHosts, agent.Hostname()) {
+		cfg.TLSHosts = append(cfg.TLSHosts, agent.Hostname())
+	}
+	return nil
 }
 
 func (s *Server) setupRuntimeMatches(cfg configuration.Config) bool {
@@ -347,6 +386,7 @@ func (s *Server) setupRuntimeMatches(cfg configuration.Config) bool {
 		strings.TrimSpace(s.tlsOpts.KeyFile) != cfg.TLSKeyFile ||
 		!strings.EqualFold(strings.TrimSpace(string(s.tlsOpts.ClientCerts)), cfg.ClientCerts) ||
 		(cfg.ConsoleHostname != "" && s.consoleTLSOpts.Hostname != "" && !strings.EqualFold(s.consoleTLSOpts.Hostname, cfg.ConsoleHostname)) ||
+		(cfg.ConsoleTLSListen != "" && s.consoleTLSOpts.Listen != cfg.ConsoleTLSListen) ||
 		(cfg.ConsoleTLSCertFile != "" && s.consoleTLSOpts.CertFile != cfg.ConsoleTLSCertFile) ||
 		(cfg.ConsoleTLSKeyFile != "" && s.consoleTLSOpts.KeyFile != cfg.ConsoleTLSKeyFile) {
 		return false
@@ -445,7 +485,35 @@ func (s *Server) handleStatusPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) runDiagnostics(ctx context.Context) []diagnostics.Result {
-	return diagnostics.Runner{Timeout: 8 * time.Second, Limit: 4, Checks: s.diagnosticChecks()}.Run(ctx)
+	checks := append(s.diagnosticChecks(), s.checkSetupTelemetry)
+	results := diagnostics.Runner{Timeout: 8 * time.Second, Limit: 4, Checks: checks}.Run(ctx)
+	cfg := s.setupConfiguration()
+	for i := range results {
+		r := &results[i]
+		switch r.ID {
+		case "network":
+			if cfg.ConsoleURL == "" || cfg.AgentURL == "" {
+				r.State = diagnostics.Fail
+				r.Summary = "The console and agent URLs are not both saved."
+				r.Evidence = ""
+				r.Remediation = "Enter both URLs in Network and save them in Security."
+			} else if r.State == diagnostics.Pass && s.setupConfigPath != "" && !s.setupRuntimeMatches(cfg) {
+				r.State = diagnostics.Fail
+				r.Summary = "The running hub is not using the saved settings."
+				r.Evidence = "Saved console " + safeURL(cfg.ConsoleURL) + " · agent " + safeURL(cfg.AgentURL)
+				r.Remediation = "Restart ominull-hub.service and reopen setup with a fresh token. If this persists, check for command-line overrides."
+			}
+		case "package":
+			if r.State == diagnostics.Fail && r.Evidence != "" {
+				r.Remediation = "Restore the listed agent files from the matching signed release in " + s.binaryDir + ". If the hub or ominullctl is missing, repair the hub package."
+			}
+		case "heartbeats":
+			r.Title = "Native agent heartbeat"
+		case "native_transport":
+			r.Title = "Local transport test"
+		}
+	}
+	return results
 }
 
 func safeURL(raw string) string {
@@ -467,12 +535,23 @@ func secureStringEqual(a, b string) bool {
 	return diff == 0
 }
 
-var setupGateTemplate = template.Must(template.New("setup-gate").Parse(`<!doctype html><html lang="en"><head>{{.Head}}</head><body><main class="gate"><form method="post" action="/api/v1/setup/session"><h1>Ominull first-run setup</h1><p>Run <code>ominullctl setup-token</code> on the hub host. Token is one-use and never appears in a URL.</p><input type="password" name="token" autocomplete="off" required autofocus placeholder="Local setup token"><button class="btn btn-primary" type="submit">Open setup</button></form></main></body></html>`))
+var setupGateTemplate = template.Must(template.New("setup-gate").Parse(`<!doctype html>
+<html lang="en"><head>{{.Head}}<link rel="stylesheet" href="/pages.css"></head>
+<body class="setup-page"><main class="gate">
+<form method="post" action="/api/v1/setup/session">
+  <h1>Ominull setup</h1>
+  <p>On the hub, run <code>sudo ominullctl setup-token</code>. To resume after a restart or recover access, run <code>sudo ominullctl setup-token --rotate</code>.</p>
+  {{if .Message}}<p class="setup-message" data-tone="crit" role="alert">{{.Message}}</p>{{end}}
+  <label for="token">One-use setup token</label>
+  <input type="password" id="token" name="token" autocomplete="off" required autofocus>
+  <button class="btn btn-primary" type="submit">Open setup</button>
+</form></main></body></html>`))
 
-func setupGateDocument(nonce, version string) []byte {
+func setupGateDocument(nonce, version, message string) []byte {
 	var b strings.Builder
 	_ = setupGateTemplate.Execute(&b, map[string]any{
-		"Head": template.HTML(consoleSharedHead("Ominull setup", nonce, version)),
+		"Head":    template.HTML(consoleSharedHead("Ominull setup", nonce, version)),
+		"Message": message,
 	})
 	return []byte(b.String())
 }

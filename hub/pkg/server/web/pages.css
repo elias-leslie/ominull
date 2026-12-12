@@ -508,3 +508,45 @@ body.page .btn[data-danger="true"] {
   font: inherit;
   font-size: var(--t-4);
 }
+
+/* First-run setup */
+.setup-page .gate {
+  min-height: 100dvh;
+  padding: var(--s-3) 0;
+}
+.setup-page .setup-step,
+.setup-page .gate form {
+  overflow-wrap: anywhere;
+}
+.setup-page .gate form {
+  width: min(48ch, calc(100vw - 2 * var(--s-3)));
+  min-width: 0;
+}
+.setup-page .gate input,
+.setup-page .setup-fields label,
+.setup-page .setup-group {
+  min-width: 0;
+}
+.setup-page fieldset {
+  border: 0;
+}
+.setup-page summary {
+  cursor: pointer;
+  color: var(--brand);
+  padding: var(--s-2) 0;
+}
+.setup-page .diag-grid + details,
+.setup-page #setup-installer p {
+  margin-top: var(--s-2);
+}
+@media (max-width: 700px) {
+  .setup-page .setup-progress {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .setup-page .setup-progress button {
+    padding: var(--s-2) var(--s-1);
+    text-align: center;
+    overflow-wrap: anywhere;
+    font-size: var(--t-1);
+  }
+}
