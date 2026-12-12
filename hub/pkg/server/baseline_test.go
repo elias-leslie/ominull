@@ -318,3 +318,24 @@ func TestUnisolateIsNeverGated(t *testing.T) {
 		t.Errorf("the endpoint is still isolated after a release")
 	}
 }
+
+func TestPartialBulkReleaseReportsRecordedRequests(t *testing.T) {
+	srv, store := setupTestServer(t)
+	defer store.Close()
+	for _, id := range []string{"first", "second"} {
+		seedBaselineEndpoint(t, store, id)
+		if err := store.SetEndpointIsolation(id, true, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.DB().Exec("CREATE TRIGGER stop_release BEFORE UPDATE OF is_isolated ON endpoints WHEN OLD.id='second' BEGIN SELECT RAISE(ABORT,'fixture'); END"); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/endpoints/unisolate-bulk", strings.NewReader(`{"scope":"ids","ids":["first","second"]}`))
+	req.Header.Set("X-Role", "admin")
+	w := httptest.NewRecorder()
+	srv.handleBulkUnisolate(w, req)
+	if w.Code != 500 || !strings.Contains(w.Body.String(), `"released":["first"]`) {
+		t.Fatalf("unexpected release response %d: %s", w.Code, w.Body)
+	}
+}

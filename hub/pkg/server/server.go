@@ -2397,11 +2397,13 @@ func (s *Server) handleBulkUnisolate(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			return
 		}
-		for _, id := range ids {
+		for i, id := range ids {
 			if err := s.store.SetEndpointIsolation(id, false, nil); err != nil {
-				writeJSONError(w, http.StatusInternalServerError, err.Error())
+				s.audit(r, "BULK_UNISOLATE_PARTIAL", id, fmt.Sprintf("Release stopped after %d of %d requests", i, len(ids)))
+				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": "Could not save release for " + id, "released": ids[:i]})
 				return
 			}
+			s.audit(r, "UNISOLATE_HOST", id, "Requested release in a bulk operation")
 			count++
 		}
 	} else {
@@ -2413,7 +2415,7 @@ func (s *Server) handleBulkUnisolate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	s.audit(r, "BULK_UNISOLATE", req.Scope+":"+req.Value, fmt.Sprintf("Returned %d endpoint(s) to the network", count))
+	s.audit(r, "BULK_UNISOLATE", req.Scope+":"+req.Value, fmt.Sprintf("Requested release for %d endpoint(s)", count))
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
