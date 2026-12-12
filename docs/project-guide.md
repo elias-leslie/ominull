@@ -27,27 +27,27 @@ Supported products:
 - Linux agent `.deb`
 - Windows agent `.msi`
 
-macOS, kernel drivers, packet capture, Copilot, WebSockets, SSH deployment, and
-other retired product paths are not supported.
-
 ## Install the hub
 
-The supported hub host is a Debian-family Linux machine. Install the registered
-package as root:
+Use a Debian-family systemd host on site or in a private cloud network.
+Use the verified release package after signing and bundling. A development
+build alone lacks the signed agent downloads. Keep management access private.
+The tunnel and DNS records for a hosted deployment are operator-managed.
 
 ```bash
 # Replace RELEASE_VERSION with the version of the verified package.
-sudo dpkg -i ./ominull-hub_RELEASE_VERSION_amd64.deb
+sudo apt install ./ominull-hub_RELEASE_VERSION_amd64.deb
 sudo ominullctl setup-token
 ```
 
 The package creates `/opt/ominull/bin/ominull-hub`, `/usr/bin/ominullctl`,
 `/etc/ominull/hub.env`, the package-owned `ominull-hub.service`, and the
-root-only local setup-token file. The database, grant keys (`/var/lib/ominull/grants`),
+protected local setup-token file. The database, grant keys (`/var/lib/ominull/grants`),
 device PKI, release artifacts, backups, and operator configuration survive an
 upgrade, remove, reinstall, or hub purge. Purge is never a database delete.
 
-Open `http://<hub-lan-name>:9999/setup` or the configured HTTPS console URL.
+Open `http://127.0.0.1:9999/setup` locally, through a private port forward to
+the hub, or use the configured HTTPS console origin with `/setup`.
 Enter the token in the page. The token is accepted in a POST body only,
 exchanged for a short-lived HTTP-only setup session, and consumed once. It is
 never put in a URL, service argument, package field, or log. Generate a new
@@ -57,37 +57,28 @@ break-glass token locally with:
 sudo ominullctl setup-token --rotate
 ```
 
-The wizard saves validated package configuration and walks through:
+1. In **Preflight**, check the package, service, storage and downloads.
+   A missing platform or signature means the bundle is incomplete.
+2. In **Network**, enter the administrator email and both origins. For a
+   private network use a resolvable console name on port 8443 and the agent
+   listener on 9443. For Cloudflare, use separate HTTPS names as described below.
+3. In **Security**, check the certificate names. Sign-in providers are optional.
+   If a restart is requested, restart the package service, run
+   `sudo ominullctl setup-token --rotate` and reopen the saved console URL
+   with `/setup`. The wizard resumes from saved settings.
+4. In **Install agent**, use a prepared installer or the SSH command for one
+   machine. Generate ordinary traffic on that machine, then choose **Verify**.
+   The wizard checks for a current native heartbeat and recent stored traffic
+   from that same device. A local transport test or an empty heartbeat alone
+   cannot finish setup.
+5. Sign in to the console with an authorized operator identity or the local
+   admin key. A setup token only opens the wizard. Use `/status` to rerun
+   diagnostics. `ominullctl setup-status` reports token availability only.
 
-1. Host, package, service, storage, PKI, listener, URL, and dependency checks.
-2. Local administrator identity and recovery.
-3. LAN or optional-Cloudflare network mode and separate console/agent URLs.
-4. DNS and self-issued or operator-supplied server certificates.
-5. Client-certificate proof mode: optional during migration, or required after
-   every retained agent is proven.
-6. Optional native OIDC and optional Cloudflare Access console authentication.
-7. Separate WAN agent access with a JSON-only, non-redirecting agent route.
-8. Native Linux/Windows installation, enrollment, heartbeat, and provenance proof.
-
-After saving a changed listener or certificate configuration, restart the one
-hub service. The permanent `/status` page runs the same bounded checks and
-can reopen diagnostics without reopening first-run setup. A configured upgrade
-does not silently create a new setup token or reset setup state. When OIDC or
-Cloudflare is down, `sudo ominullctl setup-status` and `sudo ominullctl setup-token
---rotate` still work locally; a fresh token opens a recovery session and is audited,
-but clears nothing.
-
-The package service reads `/etc/ominull/hub.env`. Normal installation needs no
-manual edits. Its important paths and defaults are:
-
-```text
-OMINULL_DB=/var/lib/ominull/ominull.db
-OMINULL_ADMIN_KEY_FILE=/etc/ominull/admin.key
-OMINULL_BINARY_DIR=/opt/ominull/bin
-OMINULL_LISTEN=:9999
-OMINULL_TLS_LISTEN=:9443
-OMINULL_CLIENT_CERTS=optional
-```
+The service reads the package environment file and applies settings saved by
+the packaged wizard from the hub database. Explicit command-line flags win.
+The wizard leaves the root-owned environment file and admin key alone. Keep
+the database, agent PKI and grant keys together across restores.
 
 The hub does not forward DNS or bind a DHCP listener. Router telemetry supplies
 leases, DNS observations, and optional DHCPv4 fingerprints without putting the
@@ -119,8 +110,10 @@ Native OIDC uses HTTPS discovery, authorization-code flow, state, nonce, PKCE,
 issuer/audience checks, and stable issuer-plus-subject identity binding. Public
 certificates are obtained and installed by the operator; Ominull does not alter
 router or DNS state. The hub maps `(issuer, subject)` to an explicit operator row; an
-email claim alone never grants a role. The client secret is a root-only
-`oidc-client.secret` beside the environment file and is never returned.
+email claim alone never grants a role. The packaged wizard keeps the client secret in the protected
+`/var/lib/ominull/oidc-client.secret` file. Older installations keep using the
+file next to the environment file until the wizard saves the same client
+again. Supply the new secret when switching issuer or client.
 
 For Cloudflare, the agent hostname must answer an unauthenticated probe with the hub's
 bounded JSON, not an Access login page; the wizard checks this. Access assertions count
@@ -134,27 +127,52 @@ with `OMINULL_CONSOLE_TLS_CERT` and `OMINULL_CONSOLE_TLS_KEY`, or with a leaf fr
 CA for `OMINULL_CONSOLE_HOSTNAME`; for that one, export the root with `sudo ominullctl
 console export-ca --out ca.crt` and add it to each operator machine's trust store.
 
-Agents pin the hub CA in self-issued mode and use the operating system's trust with an
-operator certificate or Cloudflare. The first CA fetch is trust-on-first-use and must use a
-channel the operator trusts; afterwards an agent refuses a missing CA, unknown issuer, wrong
-name, expired certificate or untrusted peer, with no cleartext fallback unless
-`allow_plaintext` is set. Neither platform follows redirects to another host.
+Download prepared scripts through a trusted console session. Self-issued
+installers carry the public hub CA and verify the agent URL against it. A
+generic command needs a machine that already trusts the HTTPS download URL.
+Custom certificates and Cloudflare use the operating system trust store.
+
+Open **Assets → Certificates** as an administrator to review expirations
+or **Check certificate** on a machine for the last verified certificate,
+current heartbeat proof and renewal state. A credential-only heartbeat can
+coexist with an older verified certificate. A request or offer remains
+unconfirmed until the agent presents the replacement.
 
 Client certificates last a year and renew over the agent's heartbeat. Within
 `agent_cert_renew_days` of expiry (default 60) the hub puts a new certificate and key in the
 reply, at most every `agent_cert_offer_cooldown_minutes` (default 60), until the agent presents
 it. The agent proves it against the hub on a fresh connection first and otherwise keeps the
-one it has. `POST /api/v1/endpoints/cert-renewal` with `{"endpoint_id"}` asks for a renewal now;
+one it has. `POST /api/v1/endpoints/cert-renewal` with `{"endpoint_id":"linux-example"}` asks for a renewal now;
 `GET` lists each endpoint's certificate. A Linux agent whose certificate expired while it was
 off cannot reconnect and needs re-enrolment. Renewal is not revocation: answer a leaked key by
 re-enrolling the endpoint. The `ominull.agents.certificate` health finding names what needs doing.
 
 ## Enroll Linux and Windows agents
 
-Open `/install` from a network covered by an administrator-created enrollment
-window. The page offers Linux or Windows and returns a generic bootstrap command
-plus a body-only enrollment code. The compatibility alias `/enrol` remains for
-already distributed links.
+In **Assets → Install agent**, choose the client, location, platform and
+role. If the client has no locations, add its first one there. Keep each
+prepared file private. Run the Linux script with `sudo bash` or the Windows
+script in an administrator PowerShell session. A generic command prompts
+for its code separately. **Set up LAN installs** opens a temporary enrollment
+window for users on the selected network to visit `/install`.
+
+For a remote install, run the CLI from an authorized administrator account
+with hub API access, a verified SSH host key and noninteractive SSH login.
+The Linux account needs noninteractive sudo or root without `--sudo`.
+Windows needs OpenSSH and an elevated administrator session. Replace the
+example targets with one managed host per command.
+
+```bash
+ominullctl enrol push --platform linux --sudo --role server ops@linux-host
+ominullctl enrol push --platform windows admin@windows-host
+```
+
+Use `--tenant-id` and `--location` for a particular client and site. Push
+creates its own single-use invitation for the remote hostname. If interrupted,
+check the endpoint, profile and local service before retrying. An empty Linux
+package placeholder can be retried. A working identity requires an explicit
+same-client recovery invitation pinned to its ID. A completed installer still
+needs a heartbeat and traffic in the console.
 
 Enrollment profiles have explicit lifetimes:
 
@@ -164,8 +182,8 @@ Enrollment profiles have explicit lifetimes:
 - `deployment`: persistent until revoked; still scoped to its tenant/site.
 
 The bootstrap fetches the signed native package, verifies its SHA-256 digest and
-detached ECDSA signature, invokes `dpkg` or Windows Installer, then sends the
-enrollment code in the JSON request body. The installed package writes protected
+detached ECDSA signature, uses APT (or dpkg) or Windows Installer,
+then sends the enrollment code in the HTTPS request body. The installed package writes protected
 configuration through stdin. It does not copy a daemon, create a service, or
 put enrollment material in a URL, command argument, package property, or log.
 
@@ -178,10 +196,25 @@ the updated native agent automatically adopts its unique credential, then the
 old path can be disabled. Credential listing never returns secret material;
 rotation returns the new secret once, and revocation stops the endpoint.
 
-An administrator enrolls a Linux host directly with `scripts/enroll-linux-host.sh --role ROLE
-[--monitor-only REASON] -- RUN...`, where RUN runs a command as root on the host (`ssh HOST sudo -n`, or
-`ssh root@pve-host pct exec ID --`); it needs `OMINULL_HUB_URL` and `OMINULL_ADMIN_KEY`. Agent VMs use role
-`agent`; a host the hub must never isolate also gets `--monitor-only`. The hub's Status row `ominull.fleet.coverage` names the machines that report to Aico and have no enrolled agent.
+## First incident checks
+
+- Confirm the client, endpoint ID, last authentication and last scan address
+  before acting on a finding. An empty scan and missing scan evidence are
+  different. Shared addresses can refer to several machines.
+- Review the machine’s recent flows. Repeated observations of a local service
+  can share a minute row with a representative client port. Use the original
+  finding for its specific port. Counts, bytes and loss are retained.
+- Check **Access and lock** for the signed trust bundle and the agent’s pinned
+  keys. A new client needs the release signer to run
+  `scripts/sign-trust-bundle.sh TENANT` with the authorized hub and signing
+  configuration. See [trust fabric](TRUST_FABRIC.md). Evidence jobs and remote
+  response routes are separately disabled by default.
+- Review the isolation baseline and recovery path. After isolation or release,
+  wait for a fresh matching agent report. A saved hub request or an old report
+  cannot prove current enforcement. A hub restart clears in-memory trust reports.
+
+For managed Linux hosts that require a monitor-only assignment, the existing
+`scripts/enroll-linux-host.sh` workflow supports `--monitor-only REASON`.
 
 ## Package lifecycle and updates
 

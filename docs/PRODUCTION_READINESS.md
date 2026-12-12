@@ -34,3 +34,55 @@ tell whether containment took effect. Test the path again after a failure.
 Keep the existing hub, store, package library, grants and agent transports.
 Release the hub before any agent update. Keep unverified field behavior and
 any outstanding release requirements visible until proved.
+
+## Implementation and evidence
+
+- The package starts the hub, protects service-owned state and keeps the
+  agent updater separate. The wizard resumes after restart and validates
+  the actual TLS listeners. Setup needs recent traffic from the same
+  authenticated native agent. The signed response keys have a separate check.
+- Both manual and SSH installs use the existing signed downloads, profile
+  store and transactional redemption. An invitation cannot replace an
+  unrelated endpoint. Only an explicit single-use pin can recover an ID
+  owned by the same client.
+- Assets separates enrollment, authenticated identity, certificate proof
+  and scan observations. Certificate checks run on demand. Incident actions
+  match the endpoint and client. Bulk results, pending requests, stale
+  reports, refusals and conflicting reports stay visible.
+- The isolated install test used a fresh hub, the prior signed Linux package,
+  simulated package service management and synthetic traffic over mutual TLS.
+  Manual and push paths completed setup and kept proof after restart. The push
+  test substituted a local shell for SSH. Hosted tests used fixture identity
+  services. Windows checks used package inspection, PowerShell and Wine.
+
+## Performance evidence
+
+Use the same workload on both sides of a change. Count physical rows,
+observations, bytes and loss separately. These are local fixture measurements.
+
+| Workload | Before | After | Target |
+| --- | ---: | ---: | --- |
+| Busy listener, one simulated day of hot storage | 49.27 MiB | 1.14 MiB | ≤15 MiB |
+| Ingest 92,160 listener samples | 8.33 s | 1.34 s | Keep every sample |
+| Uncached conversation query | 524.5 ms | 17.8 ms | Under 250 ms |
+| Cold analytics, 400,896 physical rows | 496 ms | 278 ms | Under 500 ms |
+| 1,007 assets, mounted rows | — | 100 | ≤100 and under 250 ms |
+
+The busy fixture used four peers and 2,880 uploads. Repeated observations of
+a service share a minute row. The first client port represents that group.
+Findings keep the original port. No existing observations were rewritten.
+The larger fixture reached 7.6 ms for the slowest of 12 uploads. The dense
+topology case still returned about 36 MiB before compression for 83,581
+edges. Keep the complete graph available and measure the real workload
+before introducing a summary view or changing retention.
+
+## Release evidence still needed
+
+- Exercise a signed release on a clean systemd host and a hosted client
+  network, including a real SSH connection and off-network agent route.
+- Verify Windows install, service restart, isolation, recovery, release and
+  certificate retry on native Windows. Follow the outstanding timed and
+  moved-hub checks in [Trust fabric](TRUST_FABRIC.md).
+- Use the [release runbook](RELEASE.md) for the hub-first rollout. Compare
+  real storage growth and query latency before and after a full busy day.
+  Treat an offline machine as unobserved until it reports again.

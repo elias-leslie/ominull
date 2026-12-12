@@ -62,13 +62,24 @@ Observation records are bounded evidence, not packet capture or proof of complet
 
 ## Getting started
 
-Use a Debian-family Linux hub host and the verified signed package matching the intended release. Follow the [project guide](docs/project-guide.md) for the package installation command, then obtain the local first-run token:
+Install the verified hub release on a Debian-family host or private cloud VM.
+Use the release that bundles both signed agent packages. Replace RELEASE_VERSION
+with the version on your package.
 
 ```bash
+sudo apt install ./ominull-hub_RELEASE_VERSION_amd64.deb
 sudo ominullctl setup-token
 ```
 
-Open the hub's `/setup` route on the configured console origin and complete the wizard. The default HTTP listener is port 9999; production console TLS/origin requirements are documented in setup. Use `/install` for the supported enrollment path after configuring an enrollment window/profile.
+Open `http://127.0.0.1:9999/setup` on the hub or through a private port
+forward. Enter the token, choose the console and agent addresses, then follow
+the restart instructions if shown. Use **Install agent** to download a one-use
+installer or push to a known SSH host. **Verify** checks for an authenticated
+agent and recent traffic from that machine.
+
+The [project guide](docs/project-guide.md#install-the-hub) covers hosted
+routing, LAN installation, SSH access, certificate renewal and the separate
+requirements for containment.
 
 ## Runtime, data, and integrations
 
