@@ -48,6 +48,12 @@ The hub audits the first observed discrepancy and changes of direction as
 `AGENT_CLOCK_RECOVERED`. Missing timestamps cannot confirm recovery.
 The comparison starts fresh when the hub restarts.
 
+[Maintenance windows](MAINTENANCE_PACKAGES.md) have their own fleet default
+and per-machine override. Choose machine time for local business hours or
+UTC for a simultaneous window. The hub calculates local time from its own
+clock and the machine's reported UTC offset. Changing the window has no
+effect on evidence times, isolation or release.
+
 When the reported clock differs by more than the grant tolerance, the signer
 can return its current UTC time signed with the tenant policy key. A connected
 agent checks the signature against its pinned key and a random challenge it
