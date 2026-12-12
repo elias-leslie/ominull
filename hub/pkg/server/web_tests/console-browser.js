@@ -58,6 +58,24 @@
   const button = document.querySelector('button[title="Sort by Asset"]'); button.focus(); button.click();
   assert(document.activeElement.title === 'Sort by Asset','Sort lost keyboard focus');
  });
+ await check('Narrow Assets keeps sorting and page selection accessible', async () => {
+  const frame=document.createElement('iframe');
+  frame.style.cssText='width:320px;height:720px;position:fixed;left:-2000px';
+  frame.src='/?demo=true#/assets';
+  try {
+   const loaded=new Promise(resolve=>frame.onload=resolve);
+   document.body.appendChild(frame);
+   await loaded;
+   const doc=frame.contentDocument;
+   const sort=()=>doc.querySelector('button[title="Sort by Last seen"]');
+   for(let i=0;i<40&&!doc.querySelector('.assets-table tr.row');i++) await wait();
+   assert(doc.querySelector('.assets-table tr.row'),'No asset rows at phone width');
+   assert(doc.querySelector('.assets-table thead input').offsetWidth,'Page selection is hidden');
+   sort().focus(); sort().click();
+   assert(doc.activeElement===sort() && sort().closest('th').getAttribute('aria-sort')!=='none','Last seen sort lost focus');
+   assert(doc.documentElement.scrollWidth<=frame.clientWidth && sort().getBoundingClientRect().right<=frame.clientWidth,'Sort is off screen');
+  } finally { frame.remove(); }
+ });
  await check('Assets filter bar toggles filters, keeps agent scope exclusive, and the strip stops repeating them', async () => {
   const saved={f:a.state.filters,q:a.state.query,s:a.state.section};
   a.state.filters={}; a.state.query=''; a.state.section='assets'; a.render();

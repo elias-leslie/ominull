@@ -4265,8 +4265,11 @@ td .path-wrap { display: inline-block; white-space: normal; overflow-wrap: anywh
 .weak-list li::before { content: "\00b7"; position: absolute; left: 2px; }
 
 @media (max-width: 900px) {
-  .assets-table table { min-width: 0; }
-  .assets-table thead { display: none; }
+  .assets-table table { min-width: 0; table-layout: fixed; }
+  .assets-table thead tr { display: flex; position: relative; align-items: center; overflow-x: auto; scrollbar-width: thin; background: var(--panel); }
+  .assets-table thead th { position: static; flex: none; padding: 0 var(--s-2); border: 0; }
+  .assets-table thead th.c-sel { display: grid; place-items: center; width: 40px; }
+  .assets-table .th-sort { min-height: 44px; }
   .assets-table tbody tr.row {
     display: grid;
     grid-template-columns: 40px minmax(0, 1fr) auto 44px;
@@ -4289,12 +4292,18 @@ td .path-wrap { display: inline-block; white-space: normal; overflow-wrap: anywh
   .assets-table tbody tr.row td.c-expo { grid-area: expo; justify-self: end; }
   .assets-table tbody tr.row td.c-agent:empty, .assets-table td.c-expo:empty { display: none; }
   .assets-table tr.grp td, .assets-table tr.exp > td { display: block; }
-  .assets-table tr.grp .tw { min-height: 32px; flex-wrap: wrap; }
+  .assets-table tr.grp .tw { min-height: 32px; flex-wrap: wrap; white-space: normal; overflow-wrap: anywhere; }
   .assets-table .detail { grid-template-columns: 1fr; }
   .assets-table .detail-stack .btn { min-height: 44px; }
   .fchip { min-height: 32px; }
   .fbar-sep { display: none; }
   .fbar .btn.mini { min-height: 32px; }
+}
+@media (max-width: 480px) {
+  .assets-table tbody tr.row {
+    grid-template-areas: "sel asset asset menu" ". addr seen seen" ". agent expo expo" ". state state state";
+  }
+  .assets-table .c-addr { white-space: normal; overflow-wrap: anywhere; }
 }
 .assets-table tr.exp .stack { gap: 0; }
 @media (max-width: 900px) {
