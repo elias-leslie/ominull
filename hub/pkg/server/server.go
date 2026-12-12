@@ -1393,7 +1393,7 @@ func (s *Server) publicURLServesHub() bool {
 // not bound yet, and a retry that reads back the cached failure it is retrying
 // would just return the same wrong answer three times.
 func (s *Server) refreshPublicURL() bool {
-	ok := probeServesHub(s.configuredInstallBase())
+	ok := s.publicScriptProbe(context.Background(), s.configuredInstallBase()+"/bootstrap.sh").servesHub
 
 	s.publicURLMu.Lock()
 	s.publicURLOK = ok
@@ -1402,34 +1402,9 @@ func (s *Server) refreshPublicURL() bool {
 	return ok
 }
 
+// An alternate origin has no configured hub CA. Use system trust.
 func probeServesHub(base string) bool {
-	if base == "" {
-		return false
-	}
-	client := &http.Client{
-		Timeout: 4 * time.Second,
-		// A redirect is the failure, not a step towards success: an identity
-		// proxy answers with one, and following it would land on a sign-in page
-		// that returns 200 and looks fine to a naive check.
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
-	resp, err := client.Get(base + "/bootstrap.sh")
-	if err != nil {
-		return false
-	}
-	defer resp.Body.Close()
-	switch resp.StatusCode {
-	case http.StatusOK:
-		// The installer itself; a sign-in page also answers 200, but never with this.
-		head := make([]byte, 2)
-		n, _ := io.ReadFull(resp.Body, head)
-		return string(head[:n]) == "#!"
-	case http.StatusUnauthorized:
-		return strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json")
-	}
-	return false
+	return probeInstaller(context.Background(), base+"/bootstrap.sh", nil, "").servesHub
 }
 
 // agentPackageName is the on-disk filename of an agent package. Signature and

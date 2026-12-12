@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"ominull/hub/pkg/configuration"
+	"ominull/hub/pkg/diagnostics"
 )
 
 func TestServer_ConsoleTLSListener(t *testing.T) {
@@ -204,6 +205,24 @@ func TestServer_ConsoleTLSSources_OperatorSupplied(t *testing.T) {
 	}
 	if res["hostname"] != "custom.example.invalid" {
 		t.Fatalf("expected hostname=custom.example.invalid, got %v", res["hostname"])
+	}
+
+	// This leaf is already inside the 30-day renewal window. A name
+	// mismatch must still take precedence over the expiry warning.
+	srv.hubURL = "https://custom.example.invalid:8443"
+	srv.SetAgentHubURL("https://localhost:9443")
+	agent, err := srv.tlsConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.tlsServer = &http.Server{TLSConfig: agent}
+	srv.consoleTLSServer = &http.Server{TLSConfig: cfg}
+	if got := srv.checkTLS(t.Context()); got.State != diagnostics.Warn || !strings.Contains(got.Summary, "Console") {
+		t.Fatalf("console expiry: %+v", got)
+	}
+	srv.hubURL = "https://wrong.example.invalid:8443"
+	if got := srv.checkTLS(t.Context()); got.State != diagnostics.Fail {
+		t.Fatalf("mismatched expiring leaf: %+v", got)
 	}
 }
 

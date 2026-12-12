@@ -247,69 +247,62 @@ func (s *Server) checkDNS(ctx context.Context) diagnostics.Result {
 	return diag("dns", "Console and agent DNS", diagnostics.Pass, "configured console and agent names resolve or are literal LAN addresses", strings.Join(hosts, ", "), "")
 }
 
-func (s *Server) checkTLS(context.Context) diagnostics.Result {
-	if strings.TrimSpace(s.tlsOpts.Listen) == "" {
-		return diag("tls", "Server certificate", diagnostics.Fail, "TLS listener is disabled", "", "enable the package TLS listener")
+// Asking the PKI for a certificate here can replace the on-disk pair
+// without changing either listener. Inspect the leaf loaded at startup.
+func listenerLeaf(server *http.Server) (*x509.Certificate, error) {
+	if server == nil || server.TLSConfig == nil || len(server.TLSConfig.Certificates) == 0 {
+		return nil, errors.New("no active TLS listener certificate")
 	}
-	cfg := s.effectiveConfiguration()
-	mode := strings.ToLower(strings.TrimSpace(cfg.TLSMode))
-	if mode == "" {
-		mode = "self-issued"
+	pair := server.TLSConfig.Certificates[0]
+	if pair.Leaf != nil {
+		return pair.Leaf, nil
 	}
-	if mode == "custom" {
-		if strings.TrimSpace(s.tlsOpts.CertFile) == "" || strings.TrimSpace(s.tlsOpts.KeyFile) == "" {
-			return diag("tls", "Server certificate", diagnostics.Fail, mode+" TLS is selected but certificate paths are not active", "", "install the certificate and key, then restart the package-owned service")
-		}
-		pair, err := tls.LoadX509KeyPair(s.tlsOpts.CertFile, s.tlsOpts.KeyFile)
-		if err != nil {
-			return diag("tls", "Server certificate", diagnostics.Fail, "configured server certificate and key do not match", "key-pair load failed", "replace the certificate/key pair and restart the service")
-		}
-		leaf, err := x509.ParseCertificate(pair.Certificate[0])
-		if err != nil {
-			return diag("tls", "Server certificate", diagnostics.Fail, "configured server certificate is not parseable", "certificate parse failed", "install a PEM server certificate with its full chain")
-		}
-		return s.tlsCertificateResult(leaf, cfg, mode)
+	if len(pair.Certificate) == 0 {
+		return nil, errors.New("empty certificate chain")
 	}
-	if s.pki == nil {
-		return diag("tls", "Server certificate", diagnostics.Fail, "self-issued TLS needs the hub PKI manager", "", "restore PKI or configure a valid operator certificate")
-	}
-	hosts := append([]string{}, s.tlsOpts.Hosts...)
-	for _, raw := range []string{cfg.ConsoleURL, cfg.AgentURL} {
-		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
-			hosts = append(hosts, u.Hostname())
-		}
-	}
-	cert, err := s.pki.ServerCertificate(hubSANs(s.hubURL, hosts))
-	if err != nil || cert == nil || len(cert.Certificate) == 0 {
-		return diag("tls", "Server certificate", diagnostics.Fail, "hub could not issue its self-signed server certificate", "", "preserve the PKI directory and restart the package-owned service")
-	}
-	leaf, err := x509.ParseCertificate(cert.Certificate[0])
-	if err != nil {
-		return diag("tls", "Server certificate", diagnostics.Fail, "hub-issued server certificate is not parseable", "certificate parse failed", "restore PKI and restart the service")
-	}
-	return s.tlsCertificateResult(leaf, cfg, "self-issued")
+	return x509.ParseCertificate(pair.Certificate[0])
 }
 
-func (s *Server) tlsCertificateResult(leaf *x509.Certificate, cfg configuration.Config, mode string) diagnostics.Result {
-	if time.Now().After(leaf.NotAfter) {
-		return diag("tls", "Server certificate", diagnostics.Fail, "server certificate is expired", leaf.NotAfter.UTC().Format(time.RFC3339), "renew or replace the server certificate")
+func (s *Server) checkTLS(context.Context) diagnostics.Result {
+	cfg := s.effectiveConfiguration()
+	const title = "Server certificates"
+	if cfg.TLSMode == "custom" && (s.tlsOpts.CertFile == "" || s.tlsOpts.KeyFile == "") {
+		return diag("tls", title, diagnostics.Fail, "The agent certificate files are not active.", "", "Check the certificate and key paths and restart the hub.")
 	}
-	if time.Until(leaf.NotAfter) < 30*24*time.Hour {
-		return diag("tls", "Server certificate", diagnostics.Warn, "server certificate expires within 30 days", leaf.NotAfter.UTC().Format(time.RFC3339), "replace the operator certificate before expiry")
+	var evidence []string
+	var expiring []string
+	now := time.Now()
+	type listenerCert struct {
+		name, origin string
+		server       *http.Server
 	}
-	hosts := []string{}
-	for _, raw := range []string{cfg.ConsoleURL, cfg.AgentURL} {
-		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" {
-			hosts = append(hosts, u.Hostname())
+	listeners := []listenerCert{{"Agent", cfg.AgentURL, s.tlsServer}}
+	if s.consoleTLSOpts.Listen != "" {
+		listeners = append(listeners, listenerCert{"Console", cfg.ConsoleURL, s.consoleTLSServer})
+	}
+	for _, listener := range listeners {
+		leaf, err := listenerLeaf(listener.server)
+		if err != nil {
+			return diag("tls", title, diagnostics.Fail, listener.name+" certificate could not be read.", err.Error(), "Check the listener settings and restart the hub.")
+		}
+		if now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) {
+			return diag("tls", title, diagnostics.Fail, listener.name+" certificate is outside its validity period.", leaf.NotBefore.UTC().Format(time.RFC3339)+" to "+leaf.NotAfter.UTC().Format(time.RFC3339), "Check the hub clock and replace the certificate if needed.")
+		}
+		// The tunnel terminates public TLS. Its names need not appear on the
+		// origin certificates. The installer probe checks the public route.
+		if u, err := url.Parse(listener.origin); err == nil && u.Scheme == "https" && cfg.NetworkMode != "cloudflare" && leaf.VerifyHostname(u.Hostname()) != nil {
+			return diag("tls", title, diagnostics.Fail, listener.name+" certificate does not cover the configured name.", u.Hostname(), "Check the URL or install a matching certificate and restart the hub.")
+		}
+		sum := sha256.Sum256(leaf.Raw)
+		evidence = append(evidence, listener.name+" SHA-256 "+hex.EncodeToString(sum[:8])+" · expires "+leaf.NotAfter.UTC().Format(time.RFC3339))
+		if leaf.NotAfter.Sub(now) < 30*24*time.Hour {
+			expiring = append(expiring, listener.name)
 		}
 	}
-	for _, host := range hosts {
-		if err := leaf.VerifyHostname(host); err != nil {
-			return diag("tls", "Server certificate", diagnostics.Fail, "server certificate does not cover a configured hostname", host, "add the hostname to the certificate SANs and restart the service")
-		}
+	if len(expiring) > 0 {
+		return diag("tls", title, diagnostics.Warn, "Certificate expiry within 30 days on "+strings.Join(expiring, " and ")+".", strings.Join(evidence, " · "), "Renew the affected certificates and restart the hub.")
 	}
-	sum := sha256.Sum256(leaf.Raw)
-	return diag("tls", "Server certificate", diagnostics.Pass, mode+" server certificate is valid for configured names", "SHA-256 "+hex.EncodeToString(sum[:8])+"; expires "+leaf.NotAfter.UTC().Format(time.RFC3339), "")
+	return diag("tls", title, diagnostics.Pass, "Listener certificates passed the local checks.", strings.Join(evidence, " · "), "")
 }
 
 // checkNativeTransport performs the proof the wizard is meant to establish:
@@ -344,9 +337,17 @@ func (s *Server) checkNativeTransport(ctx context.Context) (result diagnostics.R
 	if dialHost == "" || dialHost == "0.0.0.0" || dialHost == "::" {
 		dialHost = "127.0.0.1"
 	}
+	// Dial only the local listener, even when its certificate names public DNS.
+	cfg := s.effectiveConfiguration()
 	serverName := dialHost
-	if net.ParseIP(serverName) == nil && serverName == "" {
-		serverName = "localhost"
+	if u, err := url.Parse(cfg.AgentURL); err == nil && u.Hostname() != "" {
+		serverName = u.Hostname()
+	}
+	// A tunnel can terminate public TLS in front of a local-only origin.
+	if cfg.NetworkMode == "cloudflare" {
+		if leaf, err := listenerLeaf(s.tlsServer); err == nil && leaf.VerifyHostname(dialHost) == nil {
+			serverName = dialHost
+		}
 	}
 	probeID := strings.ReplaceAll(uuid.NewString(), "-", "")
 	endpointID := "diagnostic-" + probeID
@@ -385,8 +386,7 @@ func (s *Server) checkNativeTransport(ctx context.Context) (result diagnostics.R
 			"disposable client certificate could not be loaded", "client certificate key pair failed to load", "restore the preserved PKI directory and rerun diagnostics")
 	}
 	roots := s.pki.ClientCAPool()
-	cfg := s.effectiveConfiguration()
-	if !strings.EqualFold(strings.TrimSpace(cfg.TLSMode), "self-issued") && strings.TrimSpace(cfg.TLSMode) != "" {
+	if cfg.TLSMode == "custom" {
 		roots, err = x509.SystemCertPool()
 		if err != nil || roots == nil {
 			return diag("native_transport", "Native device transport", diagnostics.Warn,
@@ -397,6 +397,7 @@ func (s *Server) checkNativeTransport(ctx context.Context) (result diagnostics.R
 		MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: serverName,
 		Certificates: []tls.Certificate{clientCert},
 	}}
+	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, Timeout: 4 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	body, err := json.Marshal(TelemetryBatchMessage{
@@ -590,6 +591,9 @@ func (s *Server) checkBootstrap(ctx context.Context) diagnostics.Result {
 		return diag("bootstrap", "Public install surface", diagnostics.NotConfigured, "agent URL is not configured", "", "save an HTTPS agent URL in setup")
 	}
 	probe := s.publicScriptProbe(ctx, installURL+"/bootstrap.sh")
+	if errors.Is(probe.err, errConsoleListener) {
+		return diag("bootstrap", "Public install surface", diagnostics.Fail, "The agent URL reaches the console listener.", installURL, "Use the agent TLS listener or its reverse proxy. The console listener cannot verify agent certificates.")
+	}
 	if probe.err != nil {
 		return diag("bootstrap", "Public install surface", diagnostics.Warn, "agent bootstrap route could not be checked from the hub", probe.err.Error(), "check the agent route from an endpoint network; split-horizon or NAT hairpin can make this inconclusive")
 	}
@@ -608,22 +612,62 @@ type scriptProbe struct {
 	redirect  bool
 	html      bool
 	installer bool
+	servesHub bool
 }
 
 func (s *Server) publicScriptProbe(ctx context.Context, rawURL string) scriptProbe {
+	var roots *x509.CertPool
+	if !s.agentUsesSystemCA() && s.pki != nil {
+		roots = s.pki.ClientCAPool()
+	}
+	return probeInstaller(ctx, rawURL, roots, s.consoleTLSOpts.Listen)
+}
+
+var errConsoleListener = errors.New("agent URL reaches the console listener")
+
+// The two listeners serve the same script. Only reject a connection to the
+// actual local console socket. A proxy may use any public port.
+func isConsoleSocket(conn net.Conn, console string) bool {
+	_, port, err := net.SplitHostPort(console)
+	peer, ok := conn.RemoteAddr().(*net.TCPAddr)
+	if err != nil || !ok || strconv.Itoa(peer.Port) != port {
+		return false
+	}
+	local, ok := conn.LocalAddr().(*net.TCPAddr)
+	if !ok || (!peer.IP.IsLoopback() && !peer.IP.Equal(local.IP)) {
+		return false
+	}
+	// Resolve a named bind the same way as the TCP listener. A wildcard
+	// covers local interfaces only, never a remote proxy on the same port.
+	bind, err := net.ResolveTCPAddr("tcp", console)
+	return err == nil && (len(bind.IP) == 0 || bind.IP.IsUnspecified() || bind.IP.Equal(peer.IP))
+}
+
+func probeInstaller(ctx context.Context, rawURL string, roots *x509.CertPool, console string) scriptProbe {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
-		return scriptProbe{err: errors.New("console URL is not a valid absolute URL")}
+		return scriptProbe{err: errors.New("agent URL is not a valid absolute URL")}
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return scriptProbe{err: err}
 	}
-	client := &http.Client{Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	if !s.agentUsesSystemCA() && s.pki != nil {
-		client.Transport = &http.Transport{TLSClientConfig: &tls.Config{RootCAs: s.pki.ClientCAPool(), MinVersion: tls.VersionTLS12}}
-		defer client.CloseIdleConnections()
+	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}}
+	if roots == nil {
+		transport.Proxy = http.ProxyFromEnvironment
 	}
+	if console != "" {
+		transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+			if err == nil && isConsoleSocket(conn, console) {
+				conn.Close()
+				return nil, errConsoleListener
+			}
+			return conn, err
+		}
+	}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	response, err := client.Do(request)
 	if err != nil {
 		return scriptProbe{err: err}
@@ -638,6 +682,8 @@ func (s *Server) publicScriptProbe(ctx context.Context, rawURL string) scriptPro
 		status: response.Status, redirect: response.StatusCode >= 300 && response.StatusCode < 400,
 		html:      strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "html") || strings.HasPrefix(strings.TrimSpace(text), "<!doctype html"),
 		installer: response.StatusCode == http.StatusOK && strings.Contains(text, "/api/v1/enrollment/redeem"),
+		servesHub: response.StatusCode == http.StatusOK && strings.HasPrefix(text, "#!") ||
+			response.StatusCode == http.StatusUnauthorized && strings.HasPrefix(response.Header.Get("Content-Type"), "application/json"),
 	}
 }
 
