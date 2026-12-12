@@ -2,22 +2,21 @@ package storage
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"time"
 )
 
-// RecordNetworkCommsBatch persists the communication projection for one
-// accepted telemetry batch in one transaction. The event rows and this
-// projection are deliberately separate transactions: event durability is the
-// acknowledgement boundary, while a projection failure is returned to the
-// caller and never hidden behind a successful request.
+// RecordNetworkCommsBatch writes profiles alone for compatibility callers.
+// Telemetry ingestion writes the same projection together with the flows.
 func (s *Store) RecordNetworkCommsBatch(events []Event, hostname, locationID string) error {
 	if len(events) == 0 {
 		return nil
 	}
 
+	ephemeralFrom := s.GetDetectionTuning().EphemeralPortFrom
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -27,12 +26,88 @@ func (s *Store) RecordNetworkCommsBatch(events []Event, hostname, locationID str
 	}
 	defer tx.Rollback()
 
+	if err := writeCommunicationProfiles(tx, events, hostname, locationID, ephemeralFrom); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit communication batch: %w", err)
+	}
+	return nil
+}
+
+type profileKey struct {
+	endpoint, path, peer, direction string
+	service                         flowPort
+	protocol                        uint8
+	servedTenant, domain, sni       string
+}
+
+type profileTotals struct {
+	sample         *Event
+	first, last    time.Time
+	count, in, out int64
+	domain         string
+}
+
+// Keep existing client and loopback IDs. A served profile also distinguishes
+// the reported direction and names even when its peer uses the same port.
+func (k profileKey) id() string {
+	key := fmt.Sprintf("%q|%q|%q|%d|%q|%d", k.endpoint, k.path, k.peer, k.service.port, k.direction, k.protocol)
+	if k.service.served {
+		key += fmt.Sprintf("|served|%q|%q|%q", k.servedTenant, k.domain, k.sni)
+	}
+	return fmt.Sprintf("v2:%x", sha256.Sum256([]byte(key)))
+}
+
+// One upsert per profile per upload. A busy service can report many
+// different client sockets for the same peer in a single batch.
+func communicationProfiles(events []Event, ephemeralFrom int) map[profileKey]*profileTotals {
+	profiles := make(map[profileKey]*profileTotals)
+	for i := range events {
+		ev := &events[i]
+		key := profileKey{
+			endpoint: ev.EndpointID, path: strings.ReplaceAll(ev.ProcessPath, "\\", "/"),
+			peer: canonicalAddress(ev.DstIP), direction: ev.Direction, protocol: ev.Protocol,
+			service: conversationPort(ev.SrcPort, ev.DstPort, ephemeralFrom),
+		}
+		if key.direction == "" {
+			key.direction = "OUTBOUND"
+		}
+		if IsLocalFlow(*ev) {
+			key.service = flowPort{port: servicePort(ev.SrcPort, ev.DstPort)}
+		} else if key.service.served {
+			key.servedTenant, key.domain, key.sni = ev.TenantID, ev.Domain, ev.SNI
+		}
+		p := profiles[key]
+		at := ev.Timestamp.UTC()
+		if p == nil {
+			p = &profileTotals{sample: ev, first: at, last: at}
+			profiles[key] = p
+		}
+		if at.Before(p.first) {
+			p.first = at
+		}
+		if at.After(p.last) {
+			p.last = at
+		}
+		p.count++
+		p.in += ev.BytesIn
+		p.out += ev.BytesOut
+		if ev.Domain != "" {
+			p.domain = ev.Domain
+		}
+	}
+	return profiles
+}
+
+func writeCommunicationProfiles(tx *sql.Tx, events []Event, hostname, locationID string, ephemeralFrom int) error {
 	stmt, err := tx.Prepare(`
 		INSERT INTO comm_profiles (id, tenant_id, location_id, endpoint_id, hostname, process_name, process_path, dst_ip, dst_port, protocol, direction, country, first_seen, last_seen, event_count, total_bytes_in, total_bytes_out, is_baseline, domain)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
 		ON CONFLICT(id) DO UPDATE SET
-			last_seen=excluded.last_seen,
-			event_count=comm_profiles.event_count + 1,
+			first_seen=MIN(comm_profiles.first_seen, excluded.first_seen),
+			last_seen=MAX(comm_profiles.last_seen, excluded.last_seen),
+			event_count=comm_profiles.event_count + excluded.event_count,
 			total_bytes_in=comm_profiles.total_bytes_in + excluded.total_bytes_in,
 			total_bytes_out=comm_profiles.total_bytes_out + excluded.total_bytes_out,
 			domain=CASE WHEN excluded.domain != '' THEN excluded.domain ELSE comm_profiles.domain END
@@ -42,52 +117,31 @@ func (s *Store) RecordNetworkCommsBatch(events []Event, hostname, locationID str
 	}
 	defer stmt.Close()
 
-	for _, ev := range events {
-		values := communicationValues(ev, hostname, locationID)
-		if _, err := stmt.Exec(values...); err != nil {
-			return fmt.Errorf("insert communication profile batch: %w", err)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit communication batch: %w", err)
-	}
-	return nil
-}
-
-func communicationValues(ev Event, hostname, locationID string) []interface{} {
-	ev.Timestamp = ev.Timestamp.UTC()
-	ev.SrcIP, ev.DstIP = canonicalAddress(ev.SrcIP), canonicalAddress(ev.DstIP)
-	cleanPath := strings.ReplaceAll(ev.ProcessPath, "\\", "/")
-	procName := filepath.Base(cleanPath)
-	if procName == "." || procName == "/" || procName == "\\" || procName == "" {
-		procName = "unknown"
-	}
-
-	proto := ProtocolName(int(ev.Protocol))
-	direction := ev.Direction
-	if direction == "" {
-		direction = "OUTBOUND"
-	}
-	country := ev.Country
-	if country == "" {
-		country = CountryUnknown
-	}
 	if locationID == "" {
 		locationID = "loc-home"
 	}
-	// A loopback conversation is profiled by its service port: the server
-	// side of it reports the client's ephemeral port as the destination, and
-	// one profile per ephemeral port was 80% of this table.
-	if IsLocalFlow(ev) {
-		ev.DstPort = servicePort(ev.SrcPort, ev.DstPort)
+	for k, p := range communicationProfiles(events, ephemeralFrom) {
+		ev := p.sample
+		procName := filepath.Base(k.path)
+		if procName == "." || procName == "/" || procName == "\\" || procName == "" {
+			procName = "unknown"
+		}
+		country := ev.Country
+		if country == "" {
+			country = CountryUnknown
+		}
+		direction := k.direction
+		if k.service.served {
+			// Replies from a listener must not seed outbound agent history.
+			direction = "INBOUND"
+		}
+		if _, err := stmt.Exec(k.id(), ev.TenantID, locationID, k.endpoint, hostname,
+			procName, ev.ProcessPath, k.peer, k.service.port, ProtocolName(int(k.protocol)), direction, country,
+			p.first, p.last, p.count, p.in, p.out, p.domain); err != nil {
+			return fmt.Errorf("insert communication profile batch: %w", err)
+		}
 	}
-	profileKey := fmt.Sprintf("%q|%q|%q|%d|%q|%d", ev.EndpointID, cleanPath, ev.DstIP, ev.DstPort, direction, ev.Protocol)
-	profileID := fmt.Sprintf("v2:%x", sha256.Sum256([]byte(profileKey)))
-	return []interface{}{
-		profileID, ev.TenantID, locationID, ev.EndpointID, hostname,
-		procName, ev.ProcessPath, ev.DstIP, ev.DstPort, proto, direction, country,
-		ev.Timestamp, ev.Timestamp, ev.BytesIn, ev.BytesOut, ev.Domain,
-	}
+	return nil
 }
 
 // InsertTelemetryBatch is the durable ingestion boundary for the hub. Event
@@ -102,6 +156,7 @@ func (s *Store) IngestTelemetryBatch(events []Event, hostname, locationID string
 		return nil
 	}
 
+	ephemeralFrom := s.GetDetectionTuning().EphemeralPortFrom
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	started := time.Now()
@@ -113,29 +168,10 @@ func (s *Store) IngestTelemetryBatch(events []Event, hostname, locationID string
 	}
 	defer tx.Rollback()
 
-	commStmt, err := tx.Prepare(`
-		INSERT INTO comm_profiles (id, tenant_id, location_id, endpoint_id, hostname, process_name, process_path, dst_ip, dst_port, protocol, direction, country, first_seen, last_seen, event_count, total_bytes_in, total_bytes_out, is_baseline, domain)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 1, ?)
-		ON CONFLICT(id) DO UPDATE SET
-			last_seen=excluded.last_seen,
-			event_count=comm_profiles.event_count + 1,
-			total_bytes_in=comm_profiles.total_bytes_in + excluded.total_bytes_in,
-			total_bytes_out=comm_profiles.total_bytes_out + excluded.total_bytes_out,
-			domain=CASE WHEN excluded.domain != '' THEN excluded.domain ELSE comm_profiles.domain END
-	`)
-	if err != nil {
-		return fmt.Errorf("prepare telemetry communication profiles: %w", err)
+	if err := writeCommunicationProfiles(tx, events, hostname, locationID, ephemeralFrom); err != nil {
+		return err
 	}
-	defer commStmt.Close()
-
-	for _, ev := range events {
-		ev.SrcIP, ev.DstIP = canonicalAddress(ev.SrcIP), canonicalAddress(ev.DstIP)
-		ev.Timestamp = ev.Timestamp.UTC()
-		if _, err := commStmt.Exec(communicationValues(ev, hostname, locationID)...); err != nil {
-			return fmt.Errorf("insert telemetry communication profile: %w", err)
-		}
-	}
-	flows, err := s.writeFlows(tx, events, true)
+	flows, err := s.flowWriter.begin(tx, true).write(events, ephemeralFrom)
 	if err != nil {
 		return fmt.Errorf("insert telemetry flows: %w", err)
 	}

@@ -18,9 +18,9 @@ import (
 // about 2.4 GB a day. The same evidence now lives in:
 //
 //   - flows: one row per process instance, direction, protocol, source address,
-//     destination, port and name per minute. Repeat samples of the same flow in
+//     destination, service side, port and name per minute. Repeat samples in
 //     that minute add to its counters (samples, observation count, bytes,
-//     first/last observed). The source port of the first sample is kept.
+//     first/last observed). The client port of the first sample is kept.
 //   - flow_local_hourly: loopback traffic as hourly counters per process
 //     instance and service port. It is a host talking to itself; the counters
 //     keep which process did it, how often and how much, without a row per
@@ -404,13 +404,26 @@ type geoKey struct{ country, city, asn, org string }
 
 type endpointKey struct{ tenant, endpoint string }
 
-// openFlowKey identifies a minute aggregate. The source port is not part of
-// it: repeat samples of a client talking to the same service in one minute
-// are one row, carrying the first source port seen.
+// The agent always puts the local socket first, even for OUTBOUND replies
+// from a listener. Match foldConversations: the same program can both serve
+// and call the same numbered port on a peer. Keep that role independent of
+// the reported packet direction in the shape.
+type flowPort struct {
+	port   uint16
+	served bool
+}
+
+func conversationPort(src, dst uint16, ephemeralFrom int) flowPort {
+	if src > 0 && int(src) < ephemeralFrom && int(dst) >= ephemeralFrom {
+		return flowPort{port: src, served: true}
+	}
+	return flowPort{port: dst}
+}
+
 type openFlowKey struct {
 	endpoint, minute, process, shape, geo, domain, sni int64
 	protocol                                           uint8
-	dstPort                                            uint16
+	service                                            flowPort
 	srcIP, dstIP                                       string
 }
 
@@ -503,7 +516,7 @@ var flowStatements = map[string]string{
 		samples = samples + 1, measured = measured + ?, incomplete = MAX(incomplete, ?), duration_ms = MAX(duration_ms, ?),
 		first_at = CASE WHEN first_at IS NULL OR (? IS NOT NULL AND ? < first_at) THEN COALESCE(?, first_at) ELSE first_at END,
 		last_at = CASE WHEN last_at IS NULL OR (? IS NOT NULL AND ? > last_at) THEN COALESCE(?, last_at) ELSE last_at END,
-		observed_at = COALESCE(?, observed_at)
+		observed_at = CASE WHEN observed_at IS NULL OR ? > observed_at THEN ? ELSE observed_at END
 		WHERE id = ?`,
 	"local": `INSERT INTO flow_local_hourly (endpoint_ref, hour, process_ref, shape_ref, protocol, service_port, samples, obs_count, bytes_in, bytes_out, first_at, last_at)
 		VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
@@ -785,7 +798,7 @@ func servicePort(a, b uint16) uint16 {
 
 // add records one normalized event (addresses canonical, time UTC, country
 // filled in).
-func (b *flowBatch) add(ev Event) error {
+func (b *flowBatch) add(ev Event, ephemeralFrom int) error {
 	tenant := ev.TenantID
 	if tenant == "" {
 		tenant = "default"
@@ -853,7 +866,8 @@ func (b *flowBatch) add(ev Event) error {
 	}
 	var observedAt interface{}
 	if ev.ObservedAt != nil && !ev.ObservedAt.IsZero() {
-		observedAt = ev.ObservedAt.UTC().Format(time.RFC3339Nano)
+		// Fixed fractional width keeps the SQL maximum chronological on replay.
+		observedAt = ev.ObservedAt.UTC().Format("2006-01-02T15:04:05.000000000Z")
 	}
 	incomplete := 0
 	if obs.Incomplete {
@@ -866,8 +880,9 @@ func (b *flowBatch) add(ev Event) error {
 
 	key := openFlowKey{
 		endpoint: endpointRef, minute: ev.Timestamp.Unix() / flowMinute, process: processRef, shape: shapeRef,
-		geo: geoRef, domain: domainRef, sni: sniRef, protocol: ev.Protocol, dstPort: ev.DstPort,
-		srcIP: ev.SrcIP, dstIP: ev.DstIP,
+		geo: geoRef, domain: domainRef, sni: sniRef, protocol: ev.Protocol,
+		service: conversationPort(ev.SrcPort, ev.DstPort, ephemeralFrom),
+		srcIP:   ev.SrcIP, dstIP: ev.DstIP,
 	}
 	rowID, open := b.open[key]
 	if !open {
@@ -879,7 +894,7 @@ func (b *flowBatch) add(ev Event) error {
 			return err
 		}
 		res, err := st.Exec(ev.BytesIn, ev.BytesOut, obs.Count, obs.Lost, measured, incomplete, 0,
-			first, first, first, last, last, last, observedAt, rowID)
+			first, first, first, last, last, last, observedAt, observedAt, rowID)
 		if err != nil {
 			return fmt.Errorf("merge flow: %w", err)
 		}
@@ -962,27 +977,32 @@ func normalizeFlowEvent(ev Event) Event {
 	return ev
 }
 
-// writeFlows stores events inside an open transaction. The caller holds
-// s.mu for writing and must call the returned batch's commit after a
-// successful tx.Commit.
+// The legacy copier already has a transaction and no contemporaneous
+// tuning. Keep its original destination-port grouping.
 func (s *Store) writeFlows(tx *sql.Tx, events []Event, rollups bool) (*flowBatch, error) {
-	b := s.flowWriter.begin(tx, rollups)
+	return s.flowWriter.begin(tx, rollups).write(events, 0)
+}
+
+// The caller holds s.mu and publishes the batch only after tx.Commit.
+func (b *flowBatch) write(events []Event, ephemeralFrom int) (*flowBatch, error) {
+	defer b.close()
 	for _, ev := range events {
-		if err := b.add(normalizeFlowEvent(ev)); err != nil {
-			b.close()
+		if err := b.add(normalizeFlowEvent(ev), ephemeralFrom); err != nil {
 			return nil, err
 		}
 	}
 	if err := b.finish(); err != nil {
-		b.close()
 		return nil, err
 	}
-	b.close()
 	return b, nil
 }
 
 // insertFlows is the whole write for callers without their own transaction.
 func (s *Store) insertFlows(events []Event) error {
+	if len(events) == 0 {
+		return nil
+	}
+	ephemeralFrom := s.GetDetectionTuning().EphemeralPortFrom
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	tx, err := s.db.Begin()
@@ -990,7 +1010,7 @@ func (s *Store) insertFlows(events []Event) error {
 		return err
 	}
 	defer tx.Rollback()
-	b, err := s.writeFlows(tx, events, true)
+	b, err := s.flowWriter.begin(tx, true).write(events, ephemeralFrom)
 	if err != nil {
 		return err
 	}
