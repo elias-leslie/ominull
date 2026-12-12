@@ -26,6 +26,11 @@ type AgentCertState struct {
 	NotAfter time.Time
 	Serial   string
 	SeenAt   time.Time
+	// A credential-only heartbeat does not replace the last verified leaf.
+	// Capability is unknown for observations made before it was recorded.
+	CredentialOnlyAt time.Time
+	IssuedAt         time.Time
+	RenewalCapable   *bool
 	// RenewRequestedAt is an operator's request to replace the certificate now
 	// rather than at the renewal window. It is satisfied once the endpoint
 	// presents a certificate issued after it.
@@ -34,6 +39,21 @@ type AgentCertState struct {
 	// reply. A reply can be lost, so the offer is repeated, but not on every
 	// beat (key generation is not free).
 	OfferedAt time.Time
+}
+
+// HeartbeatProof binds the observation to this exact endpoint check-in.
+// Enrollment itself writes both last_seen_at and cert_cn. Neither proves
+// that a device connected, and older proof cannot cover a later check-in.
+func (st AgentCertState) HeartbeatProof(ep Endpoint) string {
+	if ep.DriverVersion != "enrolling" && !ep.LastSeenAt.IsZero() && st.EndpointID == ep.ID {
+		if ep.LastSeenAt.Equal(st.SeenAt) {
+			return "verified"
+		}
+		if ep.LastSeenAt.Equal(st.CredentialOnlyAt) {
+			return "credential_only"
+		}
+	}
+	return "unknown"
 }
 
 func (s *Store) initAgentCertSchema() error {
@@ -46,7 +66,15 @@ func (s *Store) initAgentCertSchema() error {
 		renew_requested_at TEXT NOT NULL DEFAULT '',
 		offered_at TEXT NOT NULL DEFAULT ''
 	)`)
-	return err
+	if err != nil {
+		return err
+	}
+	for _, column := range []string{"credential_only_at TEXT NOT NULL DEFAULT ''", "issued_at TEXT NOT NULL DEFAULT ''", "renewal_capable INTEGER"} {
+		if err := runAdditiveMigration(s.db, "ALTER TABLE endpoint_certificates ADD COLUMN "+column); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func formatCertTime(t time.Time) string {
@@ -64,14 +92,39 @@ func parseCertTime(v string) time.Time {
 	return t
 }
 
-// RecordAgentCertSeen notes the certificate an endpoint presented on a verified
-// handshake. Written on every heartbeat that carries one; cheap and idempotent.
+// RecordAgentCertSeen imports a verified observation without capability or issue time.
 func (s *Store) RecordAgentCertSeen(endpointID string, notAfter time.Time, serial string, at time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`INSERT INTO endpoint_certificates (endpoint_id, not_after, serial, seen_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT(endpoint_id) DO UPDATE SET not_after = excluded.not_after, serial = excluded.serial, seen_at = excluded.seen_at`,
-		endpointID, formatCertTime(notAfter), serial, formatCertTime(at))
+	return s.recordAgentCertSeenLocked(AgentCertState{EndpointID: endpointID, NotAfter: notAfter, Serial: serial, SeenAt: at})
+}
+
+// RecordAgentCertHeartbeat stores the authenticated heartbeat evidence
+// independently of requests and offers. Concurrent replies can finish out of order.
+func (s *Store) RecordAgentCertHeartbeat(st AgentCertState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var last time.Time
+	if err := s.db.QueryRow("SELECT last_seen_at FROM endpoints WHERE id=?", st.EndpointID).Scan(&last); err != nil {
+		return err
+	}
+	if last.IsZero() || (!last.Equal(st.SeenAt) && !last.Equal(st.CredentialOnlyAt)) {
+		return nil
+	}
+	if !st.SeenAt.IsZero() {
+		return s.recordAgentCertSeenLocked(st)
+	}
+	_, err := s.db.Exec(`INSERT INTO endpoint_certificates (endpoint_id, credential_only_at, renewal_capable) VALUES (?, ?, ?)
+		ON CONFLICT(endpoint_id) DO UPDATE SET (credential_only_at, renewal_capable) = (excluded.credential_only_at, excluded.renewal_capable)`,
+		st.EndpointID, formatCertTime(st.CredentialOnlyAt), st.RenewalCapable)
+	return err
+}
+
+func (s *Store) recordAgentCertSeenLocked(st AgentCertState) error {
+	_, err := s.db.Exec(`INSERT INTO endpoint_certificates (endpoint_id, not_after, serial, seen_at, issued_at, renewal_capable) VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(endpoint_id) DO UPDATE SET not_after = excluded.not_after, serial = excluded.serial, seen_at = excluded.seen_at,
+			issued_at=excluded.issued_at, renewal_capable=excluded.renewal_capable`,
+		st.EndpointID, formatCertTime(st.NotAfter), st.Serial, formatCertTime(st.SeenAt), formatCertTime(st.IssuedAt), st.RenewalCapable)
 	return err
 }
 
@@ -100,7 +153,7 @@ func (s *Store) MarkAgentCertOffered(endpointID string, at time.Time) error {
 func (s *Store) GetAgentCertState(endpointID string) (AgentCertState, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	st, err := scanAgentCert(s.db.QueryRow(`SELECT endpoint_id, not_after, serial, seen_at, renew_requested_at, offered_at
+	st, err := scanAgentCert(s.db.QueryRow(`SELECT endpoint_id, not_after, serial, seen_at, renew_requested_at, offered_at, credential_only_at, issued_at, renewal_capable
 		FROM endpoint_certificates WHERE endpoint_id = ?`, endpointID))
 	if err == sql.ErrNoRows {
 		return AgentCertState{EndpointID: endpointID}, nil
@@ -112,7 +165,7 @@ func (s *Store) GetAgentCertState(endpointID string) (AgentCertState, error) {
 func (s *Store) ListAgentCertStates() ([]AgentCertState, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	rows, err := s.db.Query(`SELECT endpoint_id, not_after, serial, seen_at, renew_requested_at, offered_at
+	rows, err := s.db.Query(`SELECT endpoint_id, not_after, serial, seen_at, renew_requested_at, offered_at, credential_only_at, issued_at, renewal_capable
 		FROM endpoint_certificates ORDER BY endpoint_id`)
 	if err != nil {
 		return nil, err
@@ -131,11 +184,12 @@ func (s *Store) ListAgentCertStates() ([]AgentCertState, error) {
 
 func scanAgentCert(row interface{ Scan(...any) error }) (AgentCertState, error) {
 	var st AgentCertState
-	var notAfter, seen, requested, offered string
-	if err := row.Scan(&st.EndpointID, &notAfter, &st.Serial, &seen, &requested, &offered); err != nil {
+	var notAfter, seen, requested, offered, credentialOnly, issued string
+	if err := row.Scan(&st.EndpointID, &notAfter, &st.Serial, &seen, &requested, &offered, &credentialOnly, &issued, &st.RenewalCapable); err != nil {
 		return AgentCertState{}, err
 	}
 	st.NotAfter, st.SeenAt = parseCertTime(notAfter), parseCertTime(seen)
 	st.RenewRequestedAt, st.OfferedAt = parseCertTime(requested), parseCertTime(offered)
+	st.CredentialOnlyAt, st.IssuedAt = parseCertTime(credentialOnly), parseCertTime(issued)
 	return st, nil
 }

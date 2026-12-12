@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 /*
@@ -19,8 +21,8 @@ the scanner keyed by IP. A hub restart erased every discovery, and nothing
 could join against them, which is why Fleet, Scanner and Topology were three
 pages that disagreed with each other.
 
-An asset is keyed on stable identity — MAC where we know one, otherwise
-IP + subnet — and carries a nullable agent_endpoint_id. Every field is stored
+An asset uses a MAC, IP + subnet, or its enrolled endpoint when a network
+address cannot identify it uniquely. It carries a nullable agent_endpoint_id. Every field is stored
 as a *claim* with a source and a confidence rather than as a column, so:
 
   - the merge is per field, never per record: the agent can own `hostname`
@@ -35,11 +37,13 @@ as a *claim* with a source and a confidence rather than as a column, so:
 // no current rank: they remain readable in the database but cannot become
 // present-day identity or evidence.
 const (
-	SourceOperator = "operator"
-	SourceAgent    = "agent"
-	SourceScan     = "scan"
-	SourceRouter   = "router"
-	SourceInferred = "inferred"
+	SourceOperator   = "operator"
+	SourceAgent      = "agent"
+	SourceEnrollment = "enrollment"
+	SourceDiscovery  = "discovery"
+	SourceScan       = "scan"
+	SourceRouter     = "router"
+	SourceInferred   = "inferred"
 )
 
 // Fields carried as claims. Anything an operator can be shown two opinions
@@ -58,9 +62,9 @@ func sourceRank(source string) int {
 	switch source {
 	case SourceOperator:
 		return 3
-	case SourceAgent:
+	case SourceAgent, SourceEnrollment:
 		return 2
-	case SourceScan, SourceRouter:
+	case SourceScan, SourceRouter, SourceDiscovery:
 		return 1
 	}
 	return 0
@@ -79,27 +83,35 @@ type AssetClaim struct {
 
 // AssetPort is one open port observed by a scan.
 type AssetPort struct {
-	Port      int     `json:"port"`
-	Protocol  string  `json:"protocol"`
-	Service   string  `json:"service"`
-	Banner    string  `json:"banner"`
-	RiskLevel string  `json:"risk_level"`
-	LatencyMs float64 `json:"latency_ms"`
+	Port       int       `json:"port"`
+	Protocol   string    `json:"protocol"`
+	Service    string    `json:"service"`
+	Banner     string    `json:"banner"`
+	RiskLevel  string    `json:"risk_level"`
+	LatencyMs  float64   `json:"latency_ms"`
+	Source     string    `json:"source"`
+	ObservedAt time.Time `json:"observed_at"`
 }
 
 // Asset is one host on the network, however we came to know about it.
 type Asset struct {
-	ID              string    `json:"id"`
-	IdentityKind    string    `json:"identity_kind"` // "mac" or "ip"
-	IdentityValue   string    `json:"identity_value"`
-	AgentEndpointID string    `json:"agent_endpoint_id"`
-	TenantID        string    `json:"tenant_id"`
-	LocationID      string    `json:"location_id"`
-	IP              string    `json:"ip"`
-	MAC             string    `json:"mac"`
-	Subnet          string    `json:"subnet"`
-	FirstSeenAt     time.Time `json:"first_seen_at"`
-	LastSeenAt      time.Time `json:"last_seen_at"`
+	ID              string     `json:"id"`
+	IdentityKind    string     `json:"identity_kind"` // "mac", "ip", or "endpoint" when an address is missing or shared
+	IdentityValue   string     `json:"identity_value"`
+	IdentityStatus  string     `json:"identity_status"`
+	AgentProof      string     `json:"agent_proof"`
+	AgentProofAt    *time.Time `json:"agent_proof_at,omitempty"`
+	AgentIP         string     `json:"agent_ip,omitempty"`
+	PortsObservedAt *time.Time `json:"ports_observed_at,omitempty"`
+	PortsObservedIP string     `json:"ports_observed_ip,omitempty"`
+	AgentEndpointID string     `json:"agent_endpoint_id"`
+	TenantID        string     `json:"tenant_id"`
+	LocationID      string     `json:"location_id"`
+	IP              string     `json:"ip"`
+	MAC             string     `json:"mac"`
+	Subnet          string     `json:"subnet"`
+	FirstSeenAt     time.Time  `json:"first_seen_at"`
+	LastSeenAt      time.Time  `json:"last_seen_at"`
 
 	// Merged view: the winning claim per field.
 	Hostname  string  `json:"hostname"`
@@ -168,14 +180,17 @@ func (s *Store) initAssetSchema() error {
 	CREATE INDEX IF NOT EXISTS idx_asset_ports_asset ON asset_ports(asset_id);
 
 	-- Cleanup malformed or orphaned empty identity rows
-	UPDATE assets SET agent_endpoint_id = (SELECT agent_endpoint_id FROM assets WHERE id = 'asset-ip--' AND agent_endpoint_id IS NOT NULL)
-	WHERE id != 'asset-ip--' AND ip = (SELECT ip FROM assets WHERE id = 'asset-ip--') AND (SELECT agent_endpoint_id FROM assets WHERE id = 'asset-ip--') IS NOT NULL;
 	DELETE FROM asset_claims WHERE asset_id = 'asset-ip--';
 	DELETE FROM asset_ports WHERE asset_id = 'asset-ip--';
 	DELETE FROM assets WHERE id = 'asset-ip--' OR identity_value = '|';
 	`
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	if err := runAdditiveMigration(s.db, "ALTER TABLE assets ADD COLUMN ports_observed_at DATETIME"); err != nil {
+		return err
+	}
+	return runAdditiveMigration(s.db, "ALTER TABLE assets ADD COLUMN ports_observed_ip TEXT NOT NULL DEFAULT ''")
 }
 
 /* ------------------------------------------------------------- identity */
@@ -273,76 +288,79 @@ func addressSortKey(ip string) string {
 // resolveAssetIDLocked finds the asset a (mac, ip, endpoint) triple belongs
 // to, creating it when it is new.
 //
-// The lookup order is what keeps one row per host. An agent installing on a
-// host the scanner already found arrives with a MAC the scanner also saw, or
-// at least with its IP; either way we land on the existing row and promote it
-// to MAC identity rather than opening a second record for the same machine.
+// A network address can link an unclaimed discovery to an endpoint. It
+// must never transfer another endpoint's claims, ports or operator edits.
 func (s *Store) resolveAssetIDLocked(mac, ip, subnet, agentEndpointID string, now time.Time) (string, error) {
 	ip = canonicalAddress(ip)
 	normMAC := NormalizeMAC(mac)
 	if subnet == "" {
 		subnet = SubnetOf(ip)
 	}
-
-	var id string
-
+	var id, owner string
+	var last time.Time
+	lookup := func(where string, args ...any) error {
+		return s.db.QueryRow("SELECT id, COALESCE(agent_endpoint_id,''), last_seen_at FROM assets WHERE "+where, args...).Scan(&id, &owner, &last)
+	}
+	err := sql.ErrNoRows
 	if agentEndpointID != "" {
-		err := s.db.QueryRow(`SELECT id FROM assets WHERE agent_endpoint_id = ?`, agentEndpointID).Scan(&id)
-		if err == nil && id != "" {
-			return id, s.reidentifyAssetLocked(id, normMAC, ip, subnet, agentEndpointID, now)
-		} else if err != nil && err != sql.ErrNoRows {
-			return "", err
+		err = lookup("agent_endpoint_id = ?", agentEndpointID)
+	}
+	if err == sql.ErrNoRows && normMAC != "" {
+		err = lookup("identity_kind = 'mac' AND identity_value = ?", normMAC)
+	}
+	shared := err == nil && owner != "" && agentEndpointID != "" && owner != agentEndpointID
+	macTaken := shared
+	if err == sql.ErrNoRows && ip != "" {
+		err = lookup("identity_kind = 'ip' AND identity_value = ?", ip+"|"+subnet)
+		if err == nil && agentEndpointID != "" {
+			if owner != "" {
+				// A shared address no longer identifies the first endpoint either.
+				shared = true
+				if _, err := s.db.Exec("UPDATE assets SET identity_kind='endpoint', identity_value=agent_endpoint_id WHERE id=?", id); err != nil {
+					return "", err
+				}
+			} else if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM assets WHERE ip=? AND id<>?)", ip, id).Scan(&shared); err != nil {
+				return "", err
+			}
 		}
 	}
-
-	if normMAC != "" {
-		err := s.db.QueryRow(`SELECT id FROM assets WHERE identity_kind = 'mac' AND identity_value = ?`, normMAC).Scan(&id)
-		if err == nil && id != "" {
-			return id, s.reidentifyAssetLocked(id, normMAC, ip, subnet, agentEndpointID, now)
-		} else if err != nil && err != sql.ErrNoRows {
-			return "", err
-		}
+	if err == sql.ErrNoRows && normMAC == "" && ip != "" {
+		// Join by address alone only when it names a single host.
+		err = lookup("ip = ? AND (subnet = ? OR subnet = '' OR ? = '') GROUP BY ip HAVING COUNT(*) = 1", ip, subnet, subnet)
+		shared = err == nil && owner != "" && agentEndpointID != ""
 	}
-
-	if ip != "" {
-		err := s.db.QueryRow(`SELECT id FROM assets WHERE identity_kind = 'ip' AND identity_value = ?`, ip+"|"+subnet).Scan(&id)
-		if err == nil && id != "" {
-			return id, s.reidentifyAssetLocked(id, normMAC, ip, subnet, agentEndpointID, now)
-		} else if err != nil && err != sql.ErrNoRows {
-			return "", err
-		}
-	}
-
-	// Last join before giving up: an address we already know, on a row that
-	// is keyed by MAC. This is how a flow-only observation — which never has
-	// a hardware address — lands on the host the scanner or the agent
-	// already established, instead of forking a second record for it. Only
-	// safe in that direction: an observation that carries its own MAC has
-	// already been matched above.
-	if normMAC == "" && ip != "" {
-		err := s.db.QueryRow(`
-			SELECT id FROM assets
-			WHERE ip = ? AND (subnet = ? OR subnet = '' OR ? = '')
-			ORDER BY CASE WHEN agent_endpoint_id IS NOT NULL THEN 0 ELSE 1 END, last_seen_at DESC
-			LIMIT 1`, ip, subnet, subnet).Scan(&id)
-		if err == nil && id != "" {
-			return id, s.reidentifyAssetLocked(id, "", ip, subnet, agentEndpointID, now)
-		} else if err != nil && err != sql.ErrNoRows {
-			return "", err
-		}
-	}
-
-	kind, value := AssetIdentity(mac, ip, subnet)
-	id = assetIDFor(kind, value)
-	_, err := s.db.Exec(`
-		INSERT INTO assets (id, identity_kind, identity_value, agent_endpoint_id, tenant_id, location_id, ip, mac, subnet, first_seen_at, last_seen_at)
-		VALUES (?, ?, ?, ?, 'default', '', ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
-		id, kind, value, nullIfEmpty(agentEndpointID), ip, normMAC, subnet, now, now)
-	if err != nil {
+	if err != nil && err != sql.ErrNoRows {
 		return "", err
 	}
-	return id, nil
+	if err == nil && !shared {
+		if now.Before(last) {
+			// A backfill can establish the link, never move the host back in time.
+			if owner == "" && agentEndpointID != "" {
+				_, err = s.db.Exec("UPDATE assets SET agent_endpoint_id=? WHERE id=?", agentEndpointID, id)
+			}
+			return id, err
+		}
+		return id, s.reidentifyAssetLocked(id, normMAC, ip, subnet, agentEndpointID, now)
+	}
+	kind, value := AssetIdentity(mac, ip, subnet)
+	if agentEndpointID != "" && (macTaken || (normMAC == "" && (shared || ip == ""))) {
+		kind, value = "endpoint", agentEndpointID
+	}
+	id = assetIDFor(kind, value)
+	// An IP-derived id can outlive its original address after promotion.
+	// Never write new evidence through that old id.
+	var exists bool
+	if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM assets WHERE id=?)", id).Scan(&exists); err != nil {
+		return "", err
+	}
+	if exists {
+		id = "asset-" + uuid.NewString()
+	}
+	_, err = s.db.Exec(`
+		INSERT INTO assets (id, identity_kind, identity_value, agent_endpoint_id, tenant_id, location_id, ip, mac, subnet, first_seen_at, last_seen_at)
+		VALUES (?, ?, ?, ?, 'default', '', ?, ?, ?, ?, ?)`,
+		id, kind, value, nullIfEmpty(agentEndpointID), ip, normMAC, subnet, now, now)
+	return id, err
 }
 
 // reidentifyAssetLocked folds newly learned facts into an existing row. The
@@ -366,6 +384,14 @@ func (s *Store) reidentifyAssetLocked(id, normMAC, ip, subnet, agentEndpointID s
 				return err
 			}
 		} else if err != nil {
+			return err
+		}
+	}
+	// An IP-only agent may move without ever learning its MAC. Release
+	// the old address key so a later lease cannot inherit that endpoint.
+	if agentEndpointID != "" && ip != "" && normMAC == "" {
+		if _, err := s.db.Exec(`UPDATE assets SET identity_kind='endpoint', identity_value=?
+			WHERE id=? AND identity_kind='ip' AND ip<>?`, agentEndpointID, id, ip); err != nil {
 			return err
 		}
 	}
@@ -394,7 +420,15 @@ func (s *Store) putClaimLocked(assetID, field, source, value string, confidence 
 	if value == "" {
 		return nil
 	}
-	_, err := s.db.Exec(`
+	var prior time.Time
+	err := s.db.QueryRow("SELECT observed_at FROM asset_claims WHERE asset_id=? AND field=? AND source=?", assetID, field, source).Scan(&prior)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if now.Before(prior) {
+		return nil
+	}
+	_, err = s.db.Exec(`
 		INSERT INTO asset_claims (asset_id, field, source, value, confidence, rationale, observed_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(asset_id, field, source) DO UPDATE SET
@@ -411,7 +445,7 @@ func (s *Store) putClaimLocked(assetID, field, source, value string, confidence 
 func (s *Store) upsertAssetFromEndpointLocked(ep Endpoint) error {
 	now := ep.LastSeenAt
 	if now.IsZero() {
-		now = time.Now().UTC()
+		now = ep.CreatedAt
 	}
 	id, err := s.resolveAssetIDLocked(ep.MAC, ep.IP, "", ep.ID, now)
 	if err != nil {
@@ -423,14 +457,17 @@ func (s *Store) upsertAssetFromEndpointLocked(ep Endpoint) error {
 		return err
 	}
 
-	// The agent is ground truth for what it can see directly.
-	if err := s.putClaimLocked(id, FieldHostname, SourceAgent, ep.Hostname, 1.0, "", now); err != nil {
+	source := SourceAgent
+	if ep.DriverVersion == "enrolling" {
+		source = SourceEnrollment
+	}
+	if err := s.putClaimLocked(id, FieldHostname, source, ep.Hostname, 1.0, "", now); err != nil {
 		return err
 	}
-	if err := s.putClaimLocked(id, FieldOS, SourceAgent, ep.OS, 1.0, "", now); err != nil {
+	if err := s.putClaimLocked(id, FieldOS, source, ep.OS, 1.0, "", now); err != nil {
 		return err
 	}
-	if err := s.putClaimLocked(id, FieldRole, SourceAgent, ep.RoleTag, 1.0, "operator-assigned role tag on the agent", now); err != nil {
+	if err := s.putClaimLocked(id, FieldRole, source, ep.RoleTag, 1.0, "Endpoint role tag, which may be the default", now); err != nil {
 		return err
 	}
 	return nil
@@ -452,6 +489,16 @@ func (s *Store) UpsertAssetFromScan(ip, mac, vendor, hostname, osGuess, category
 		return err
 	}
 
+	// Telemetry's discovered_assets adapter supplies placeholder OS and
+	// risk labels with the "discovered" category and no port snapshot.
+	// Only the name and vendor are observations in that input.
+	if ports == nil && category == "discovered" {
+		if err := s.putClaimLocked(id, FieldHostname, SourceDiscovery, hostname, confidence, "Neighbor name reported by an agent", seen); err != nil {
+			return err
+		}
+		return s.putClaimLocked(id, FieldVendor, SourceDiscovery, vendor, confidence, "Neighbor vendor reported by an agent", seen)
+	}
+
 	// A scan's confidence is its fingerprint confidence; vendor comes from
 	// the OUI and is worth more than the OS guess derived from it.
 	if err := s.putClaimLocked(id, FieldHostname, SourceScan, hostname, confidence, "reverse lookup during probe", seen); err != nil {
@@ -470,7 +517,34 @@ func (s *Store) UpsertAssetFromScan(ip, mac, vendor, hostname, osGuess, category
 		return err
 	}
 
-	if _, err := s.db.Exec(`DELETE FROM asset_ports WHERE asset_id = ?`, id); err != nil {
+	// A nil slice is identity-only telemetry. An explicit empty result
+	// supersedes prior ports and needs its own timestamp to reject replays.
+	if ports == nil {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var prior sql.NullTime
+	if err := tx.QueryRow("SELECT ports_observed_at FROM assets WHERE id=?", id).Scan(&prior); err != nil {
+		return err
+	}
+	if !prior.Valid {
+		// Before the watermark, all ports of a snapshot shared one instant.
+		err = tx.QueryRow("SELECT observed_at FROM asset_ports WHERE asset_id=? LIMIT 1", id).Scan(&prior)
+		if err != nil && err != sql.ErrNoRows {
+			return err
+		}
+	}
+	if seen.Before(prior.Time) {
+		return nil
+	}
+	if _, err := tx.Exec("UPDATE assets SET ports_observed_at=?, ports_observed_ip=? WHERE id=?", seen, ip, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM asset_ports WHERE asset_id = ?`, id); err != nil {
 		return err
 	}
 	for _, p := range ports {
@@ -478,7 +552,7 @@ func (s *Store) UpsertAssetFromScan(ip, mac, vendor, hostname, osGuess, category
 		if proto == "" {
 			proto = "tcp"
 		}
-		if _, err := s.db.Exec(`
+		if _, err := tx.Exec(`
 			INSERT INTO asset_ports (asset_id, port, protocol, service, banner, risk_level, latency_ms, observed_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(asset_id, port, protocol) DO UPDATE SET
@@ -491,7 +565,7 @@ func (s *Store) UpsertAssetFromScan(ip, mac, vendor, hostname, osGuess, category
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // UpsertInferredAsset is retained only to preserve historical rows during an
@@ -545,7 +619,7 @@ func mergeClaims(a *Asset, claims []AssetClaim) {
 	best := make(map[string]int)
 	for i := range claims {
 		c := claims[i]
-		if sourceRank(c.Source) == 0 {
+		if sourceRank(c.Source) == 0 || c.Value == "" || (c.Source == SourceAgent && !a.HasAgent()) {
 			continue
 		}
 		j, seen := best[c.Field]
@@ -557,12 +631,21 @@ func mergeClaims(a *Asset, claims []AssetClaim) {
 		if sourceRank(c.Source) > sourceRank(prev.Source) ||
 			(sourceRank(c.Source) == sourceRank(prev.Source) && c.Confidence > prev.Confidence) ||
 			(sourceRank(c.Source) == sourceRank(prev.Source) && c.Confidence == prev.Confidence &&
-				(c.ObservedAt.After(prev.ObservedAt) || (c.ObservedAt.Equal(prev.ObservedAt) && c.Source == SourceScan))) {
+				(c.ObservedAt.After(prev.ObservedAt) || (c.ObservedAt.Equal(prev.ObservedAt) && (c.Source == SourceScan || c.Source == SourceEnrollment)))) {
 			best[c.Field] = i
 		}
 	}
+	identity := "unknown"
 	for _, i := range best {
 		claims[i].Winner = true
+		switch claims[i].Field {
+		case FieldHostname, FieldOS, FieldVendor, FieldCategory, FieldRole:
+			if claims[i].Source == SourceOperator {
+				identity = "operator"
+			} else if identity == "unknown" {
+				identity = "inferred"
+			}
+		}
 		switch claims[i].Field {
 		case FieldHostname:
 			a.Hostname = claims[i].Value
@@ -597,7 +680,18 @@ func mergeClaims(a *Asset, claims []AssetClaim) {
 	for _, c := range claims {
 		seenSource[c.Source] = true
 	}
-	for _, src := range []string{SourceAgent, SourceScan, SourceOperator} {
+	if a.PortsObservedAt != nil {
+		seenSource[SourceScan] = true
+	}
+	switch {
+	case a.AgentProof == "verified" || a.AgentProof == "credential_only":
+		a.IdentityStatus = "verified"
+	case a.HasAgent():
+		a.IdentityStatus = "enrolled"
+	default:
+		a.IdentityStatus = identity
+	}
+	for _, src := range []string{SourceAgent, SourceEnrollment, SourceDiscovery, SourceScan, SourceRouter, SourceOperator} {
 		if seenSource[src] {
 			a.Sources = append(a.Sources, src)
 		}
@@ -605,18 +699,20 @@ func mergeClaims(a *Asset, claims []AssetClaim) {
 }
 
 // ListAssets returns the whole asset graph, merged. tenantID filters when
-// non-empty; assets discovered before any client owns them carry the default
-// tenant and are always returned.
+// non-empty. Unassigned discoveries belong to the default tenant.
 func (s *Store) ListAssets(tenantID string) ([]Asset, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	query := `SELECT id, identity_kind, identity_value, COALESCE(agent_endpoint_id, ''), tenant_id,
-		         location_id, ip, mac, subnet, first_seen_at, last_seen_at
-		  FROM assets`
+	query := `SELECT a.id, a.identity_kind, a.identity_value, COALESCE(e.id, ''), a.tenant_id,
+		         a.location_id, a.ip, a.mac, a.subnet, a.first_seen_at, a.last_seen_at, a.ports_observed_at, a.ports_observed_ip,
+		         e.last_seen_at, COALESCE(e.ip,''), COALESCE(e.driver_version,''), COALESCE(c.seen_at,''), COALESCE(c.credential_only_at,'')
+		  FROM assets a
+		  LEFT JOIN endpoints e ON e.id=a.agent_endpoint_id AND e.tenant_id=a.tenant_id
+		  LEFT JOIN endpoint_certificates c ON c.endpoint_id=e.id`
 	args := []interface{}{}
 	if tenantID != "" {
-		query += ` WHERE tenant_id = ?`
+		query += ` WHERE a.tenant_id = ?`
 		args = append(args, tenantID)
 	}
 
@@ -630,9 +726,18 @@ func (s *Store) ListAssets(tenantID string) ([]Asset, error) {
 	index := make(map[string]int)
 	for rows.Next() {
 		var a Asset
+		var last sql.NullTime
+		var agentIP, version, seen, credentialOnly string
 		if err := rows.Scan(&a.ID, &a.IdentityKind, &a.IdentityValue, &a.AgentEndpointID, &a.TenantID,
-			&a.LocationID, &a.IP, &a.MAC, &a.Subnet, &a.FirstSeenAt, &a.LastSeenAt); err != nil {
-			continue
+			&a.LocationID, &a.IP, &a.MAC, &a.Subnet, &a.FirstSeenAt, &a.LastSeenAt, &a.PortsObservedAt, &a.PortsObservedIP,
+			&last, &agentIP, &version, &seen, &credentialOnly); err != nil {
+			return nil, err
+		}
+		st := AgentCertState{EndpointID: a.AgentEndpointID, SeenAt: parseCertTime(seen), CredentialOnlyAt: parseCertTime(credentialOnly)}
+		a.AgentProof = st.HeartbeatProof(Endpoint{ID: a.AgentEndpointID, DriverVersion: version, LastSeenAt: last.Time})
+		if a.AgentProof != "unknown" {
+			a.AgentProofAt = &last.Time
+			a.AgentIP = agentIP
 		}
 		a.Claims = make([]AssetClaim, 0)
 		a.Ports = make([]AssetPort, 0)
@@ -640,43 +745,57 @@ func (s *Store) ListAssets(tenantID string) ([]Asset, error) {
 		index[a.ID] = len(assets)
 		assets = append(assets, a)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	if len(assets) == 0 {
 		return assets, nil
 	}
 
-	claimsByAsset := make(map[string][]AssetClaim)
 	claimRows, err := s.db.Query(`SELECT asset_id, field, source, value, confidence, rationale, observed_at FROM asset_claims`)
 	if err != nil {
 		return nil, err
 	}
+	defer claimRows.Close()
 	for claimRows.Next() {
 		var id string
 		var c AssetClaim
 		if err := claimRows.Scan(&id, &c.Field, &c.Source, &c.Value, &c.Confidence, &c.Rationale, &c.ObservedAt); err != nil {
-			continue
+			return nil, err
 		}
-		claimsByAsset[id] = append(claimsByAsset[id], c)
+		if i, ok := index[id]; ok {
+			assets[i].Claims = append(assets[i].Claims, c)
+		}
 	}
-	claimRows.Close()
+	if err := claimRows.Err(); err != nil {
+		return nil, err
+	}
 
-	portRows, err := s.db.Query(`SELECT asset_id, port, protocol, service, banner, risk_level, latency_ms FROM asset_ports ORDER BY port ASC`)
+	portRows, err := s.db.Query(`SELECT asset_id, port, protocol, service, banner, risk_level, latency_ms, observed_at FROM asset_ports ORDER BY port, protocol`)
 	if err != nil {
 		return nil, err
 	}
+	defer portRows.Close()
 	for portRows.Next() {
 		var id string
 		var p AssetPort
-		if err := portRows.Scan(&id, &p.Port, &p.Protocol, &p.Service, &p.Banner, &p.RiskLevel, &p.LatencyMs); err != nil {
-			continue
+		if err := portRows.Scan(&id, &p.Port, &p.Protocol, &p.Service, &p.Banner, &p.RiskLevel, &p.LatencyMs, &p.ObservedAt); err != nil {
+			return nil, err
 		}
 		if i, ok := index[id]; ok {
+			p.Source = SourceScan
 			assets[i].Ports = append(assets[i].Ports, p)
+			if assets[i].PortsObservedAt == nil {
+				assets[i].PortsObservedAt = &p.ObservedAt
+			}
 		}
 	}
-	portRows.Close()
+	if err := portRows.Err(); err != nil {
+		return nil, err
+	}
 
 	for i := range assets {
-		mergeClaims(&assets[i], claimsByAsset[assets[i].ID])
+		mergeClaims(&assets[i], assets[i].Claims)
 	}
 
 	// Stable identity ordering, never last_seen_at.
@@ -696,10 +815,20 @@ func (s *Store) GetAsset(idOrIP string) (*Asset, error) {
 	if err != nil {
 		return nil, err
 	}
+	var match *Asset
 	for i := range assets {
-		if assets[i].ID == idOrIP || assets[i].IP == idOrIP {
+		if assets[i].ID == idOrIP {
 			return &assets[i], nil
 		}
+		if idOrIP != "" && assets[i].IP == idOrIP {
+			if match != nil {
+				return nil, fmt.Errorf("multiple assets at %q, specify asset_id", idOrIP)
+			}
+			match = &assets[i]
+		}
+	}
+	if match != nil {
+		return match, nil
 	}
 	return nil, fmt.Errorf("asset %q not found", idOrIP)
 }

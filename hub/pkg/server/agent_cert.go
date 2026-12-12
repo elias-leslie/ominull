@@ -125,21 +125,28 @@ func agentCertRenewalReason(st storage.AgentCertState, leaf *x509.Certificate, c
 // Failures are logged and never fail the heartbeat: telemetry matters more than
 // an early renewal, which is retried.
 func (s *Server) observeAgentCert(r *http.Request, endpointID string, capable bool, resp map[string]any, now time.Time) {
-	if s.pki == nil || s.tlsOpts.ClientCerts == ClientCertsOff {
-		return
-	}
 	leaf := verifiedClientLeaf(r)
 	if leaf != nil && leaf.Subject.CommonName != endpointID {
-		// The identity check upstream refuses a mismatch; never renew one.
 		return
 	}
-	if leaf != nil {
-		if err := s.store.RecordAgentCertSeen(endpointID, leaf.NotAfter, leaf.SerialNumber.Text(16), now); err != nil {
-			log.Printf("[!] Could not record the client certificate of %s: %v", endpointID, err)
-		}
+	credentialAuthed := r.Header.Get("X-Device-Endpoint-ID") == endpointID
+	observation := storage.AgentCertState{EndpointID: endpointID, RenewalCapable: &capable}
+	switch {
+	case leaf != nil:
+		observation.NotAfter = leaf.NotAfter
+		observation.Serial = leaf.SerialNumber.Text(16)
+		observation.SeenAt = now
+		observation.IssuedAt = leaf.NotBefore.Add(pki.ClientCertBackdate)
+	case credentialAuthed:
+		observation.CredentialOnlyAt = now
+	default:
+		return
+	}
+	if err := s.store.RecordAgentCertHeartbeat(observation); err != nil {
+		log.Printf("[!] Could not record the client certificate evidence of %s: %v", endpointID, err)
 	}
 	// The reply carries a private key: only ever over TLS.
-	if !capable || r.TLS == nil {
+	if !capable || r.TLS == nil || s.pki == nil || s.tlsOpts.ClientCerts == ClientCertsOff {
 		return
 	}
 	st, err := s.store.GetAgentCertState(endpointID)
@@ -147,7 +154,6 @@ func (s *Server) observeAgentCert(r *http.Request, endpointID string, capable bo
 		log.Printf("[!] Could not read the certificate state of %s: %v", endpointID, err)
 		return
 	}
-	credentialAuthed := r.Header.Get("X-Device-Endpoint-ID") == endpointID
 	reason := agentCertRenewalReason(st, leaf, credentialAuthed, now, s.agentCertRenewWindow(), s.agentCertOfferCooldown())
 	if reason == "" {
 		return
@@ -175,6 +181,118 @@ func (s *Server) observeAgentCert(r *http.Request, endpointID string, capable bo
 		fmt.Sprintf("Offered a renewed client certificate (%s; current %s; new expires %s)", reason, old, bundle.NotAfter.UTC().Format("2006-01-02")))
 }
 
+// The expiry assessment is for the last verified leaf, even when the
+// latest heartbeat used only a credential. An offer is not a receipt.
+func agentCertAssessment(st storage.AgentCertState, now time.Time, window time.Duration) string {
+	left := st.NotAfter.Sub(now)
+	switch {
+	case st.NotAfter.IsZero() || st.SeenAt.IsZero():
+		return "unknown"
+	case left <= 0:
+		return "expired"
+	case left < window/2:
+		return "expiring"
+	case left < window:
+		return "renewal_due"
+	default:
+		return "valid"
+	}
+}
+
+func agentCertRenewalState(st storage.AgentCertState) string {
+	at, state := st.RenewRequestedAt, "requested"
+	if !st.OfferedAt.IsZero() && !st.OfferedAt.Before(at) {
+		at, state = st.OfferedAt, "offered"
+	}
+	if at.IsZero() {
+		return "none"
+	}
+	if st.SeenAt.After(at) && !st.IssuedAt.Before(at.Truncate(time.Second)) {
+		return "replaced"
+	}
+	return state
+}
+
+func freshAgentProof(proof string, last, now time.Time) bool {
+	return proof != "unknown" && !last.After(now) && now.Sub(last) < feedOnlineWindow
+}
+
+func (s *Server) agentCertRow(ep storage.Endpoint, st storage.AgentCertState, now time.Time, window time.Duration) map[string]any {
+	proof := st.HeartbeatProof(ep)
+	fresh := freshAgentProof(proof, ep.LastSeenAt, now)
+	assessment := agentCertAssessment(st, now, window)
+	renewal := agentCertRenewalState(st)
+	row := map[string]any{"endpoint_id": ep.ID, "serial": st.Serial, "proof": proof, "fresh": fresh,
+		"assessment": assessment, "renewal": renewal}
+	if assessment != "unknown" {
+		row["days_left"] = daysLeft(st.NotAfter, now)
+	}
+	for k, t := range map[string]time.Time{"not_after": st.NotAfter, "seen_at": st.SeenAt, "last_seen_at": ep.LastSeenAt,
+		"renew_requested_at": st.RenewRequestedAt, "offered_at": st.OfferedAt, "credential_only_at": st.CredentialOnlyAt} {
+		if !t.IsZero() {
+			row[k] = t.UTC().Format(time.RFC3339Nano)
+		}
+	}
+	if proof != "unknown" && st.RenewalCapable != nil {
+		row["renewal_capable"] = *st.RenewalCapable
+	}
+	var action string
+	switch {
+	case ep.DriverVersion == "enrolling":
+		action = "Check for the first authenticated heartbeat after enrollment."
+	case s.tlsOpts.ClientCerts == ClientCertsOff || s.pki == nil:
+		action = "Check the hub’s client certificate settings before requesting renewal."
+	case !fresh && assessment == "expired":
+		action = "Check the next connection. Re-enroll the machine if the expired certificate blocks it."
+	case proof == "unknown":
+		action = "Check device authentication on the next heartbeat."
+	case !fresh:
+		action = "Check the next heartbeat for current certificate evidence."
+	case st.RenewalCapable != nil && !*st.RenewalCapable && (assessment != "valid" || proof != "verified" || renewal == "requested" || renewal == "offered"):
+		action = "The agent did not report renewal support. Check its version and update it if needed."
+	case renewal == "offered":
+		action = "Look for a replacement certificate on the next heartbeat. Check the agent log if it keeps using the old one."
+	case renewal == "requested":
+		action = "Check for a renewal offer on the next heartbeat."
+	case proof == "credential_only":
+		action = "Check the agent’s client certificate configuration. Request renewal if it needs a replacement."
+	case assessment == "expired":
+		action = "Check for a replacement certificate. Re-enroll if the agent cannot reconnect."
+	case assessment == "expiring" || assessment == "renewal_due":
+		action = "Check for an automatic renewal offer and review the agent log if none arrives."
+	case assessment == "unknown":
+		action = "Check the next verified heartbeat for the certificate expiry."
+	default:
+		action = "No renewal needed yet."
+	}
+	row["action"] = action
+	return row
+}
+
+// Inventory starts with registered endpoints so a missing certificate row
+// is visible. Retired and deleted devices keep their history out of this view.
+func (s *Server) agentCertInventory() ([]storage.Endpoint, map[string]storage.AgentCertState, error) {
+	endpoints, err := s.store.ListEndpoints("")
+	if err != nil {
+		return nil, nil, err
+	}
+	states, err := s.store.ListAgentCertStates()
+	if err != nil {
+		return nil, nil, err
+	}
+	byID := make(map[string]storage.AgentCertState, len(states))
+	for _, st := range states {
+		byID[st.EndpointID] = st
+	}
+	current := endpoints[:0]
+	for _, ep := range endpoints {
+		if ep.Status != "retired" {
+			current = append(current, ep)
+		}
+	}
+	return current, byID, nil
+}
+
 // handleAgentCertRenewal lists what the hub knows about agent certificates
 // (GET) or asks for one endpoint's certificate to be replaced on its next
 // heartbeat (POST {"endpoint_id"}). The renewal itself needs no approval: the
@@ -182,26 +300,18 @@ func (s *Server) observeAgentCert(r *http.Request, endpointID string, capable bo
 func (s *Server) handleAgentCertRenewal(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		states, err := s.store.ListAgentCertStates()
+		endpoints, byID, err := s.agentCertInventory()
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "certificate state could not be read")
 			return
 		}
-		out := make([]map[string]any, 0, len(states))
-		for _, st := range states {
-			row := map[string]any{"endpoint_id": st.EndpointID, "serial": st.Serial}
-			if !st.NotAfter.IsZero() {
-				row["days_left"] = daysLeft(st.NotAfter, time.Now())
-			}
-			for k, t := range map[string]time.Time{"not_after": st.NotAfter, "seen_at": st.SeenAt,
-				"renew_requested_at": st.RenewRequestedAt, "offered_at": st.OfferedAt} {
-				if !t.IsZero() {
-					row[k] = t.UTC().Format(time.RFC3339)
-				}
-			}
-			out = append(out, row)
+		sort.Slice(endpoints, func(i, j int) bool { return endpoints[i].ID < endpoints[j].ID })
+		now, window := time.Now().UTC(), s.agentCertRenewWindow()
+		out := make([]map[string]any, 0, len(endpoints))
+		for _, ep := range endpoints {
+			out = append(out, s.agentCertRow(ep, byID[ep.ID], now, window))
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"renew_days": int(s.agentCertRenewWindow().Hours() / 24), "certificates": out})
+		writeJSON(w, http.StatusOK, map[string]any{"renew_days": int(window.Hours() / 24), "certificates": out})
 	case http.MethodPost:
 		var req struct {
 			EndpointID string `json:"endpoint_id"`
@@ -244,26 +354,16 @@ func daysLeft(t, now time.Time) int {
 }
 
 // agentCertFinding tells Nightshift whether agent certificates are renewing.
-// Renewal starts agent_cert_renew_days before expiry; a certificate still in
-// use at half that window has failed to renew for weeks and needs a person
-// (an agent too old to renew, a machine that has been off, or one that keeps
-// failing to install it). Messages may reach a push, so they carry counts and
+// At half the configured window report the last known expiry without
+// inferring why it has not changed. Messages may reach a push, so they carry counts and
 // never a device name; the machines are the finding's resources. Endpoints
 // never seen presenting a certificate are counted as unknown, not as fine;
 // they do not raise the finding, since an offline laptop would keep it open.
 func (s *Server) agentCertFinding(now time.Time) (feedFinding, error) {
 	const uid, title = "ominull.agents.certificate", "Agent client certificates"
-	states, err := s.store.ListAgentCertStates()
+	endpoints, byID, err := s.agentCertInventory()
 	if err != nil {
 		return feedFinding{}, err
-	}
-	endpoints, err := s.store.ListEndpoints("")
-	if err != nil {
-		return feedFinding{}, err
-	}
-	byID := map[string]storage.AgentCertState{}
-	for _, st := range states {
-		byID[st.EndpointID] = st
 	}
 	window := s.agentCertRenewWindow()
 	warn := window / 2
@@ -274,26 +374,21 @@ func (s *Server) agentCertFinding(now time.Time) (feedFinding, error) {
 	var due []entry
 	var unknown []string
 	var unknownRes, renewingRes []feedResource
-	// Each machine with a certificate due is counted once, by what it needs:
-	// off line (renews when back, re-enrol once expired), never offered one
-	// (its agent does not ask, so it is too old), or offered and still on the
-	// old one (installing fails; its agent log says why).
-	expired, offline, tooOld, notInstalling := 0, 0, 0, 0
+	expired, stale, noOffer, unconfirmed := 0, 0, 0, 0
 	next := entry{}
 	certs := map[string]any{}
 	for _, ep := range endpoints {
-		if ep.Status == "retired" {
-			continue
-		}
 		res := feedResource{Type: "endpoint", Name: ep.Hostname, UID: ep.ID}
-		st, ok := byID[ep.ID]
-		if !ok || st.NotAfter.IsZero() {
+		st := byID[ep.ID]
+		assessment := agentCertAssessment(st, now, window)
+		if assessment == "unknown" {
 			unknown = append(unknown, ep.ID)
 			unknownRes = append(unknownRes, res)
 			continue
 		}
-		left := st.NotAfter.Sub(now)
-		row := map[string]any{"not_after": st.NotAfter.UTC().Format(time.RFC3339), "days_left": daysLeft(st.NotAfter, now)}
+		renewal := agentCertRenewalState(st)
+		row := map[string]any{"not_after": st.NotAfter.UTC().Format(time.RFC3339), "days_left": daysLeft(st.NotAfter, now),
+			"seen_at": st.SeenAt.UTC().Format(time.RFC3339), "proof": st.HeartbeatProof(ep), "assessment": assessment, "renewal": renewal}
 		if ep.DriverVersion != "" {
 			row["agent_version"] = ep.DriverVersion
 		}
@@ -308,20 +403,20 @@ func (s *Server) agentCertFinding(now time.Time) (feedFinding, error) {
 			next = entry{res, st.NotAfter}
 		}
 		switch {
-		case left < warn:
+		case assessment == "expiring" || assessment == "expired":
 			due = append(due, entry{res, st.NotAfter})
-			if left <= 0 {
+			if assessment == "expired" {
 				expired++
 			}
 			switch {
-			case !ep.LastSeenAt.IsZero() && now.Sub(ep.LastSeenAt) > 48*time.Hour:
-				offline++
-			case st.OfferedAt.IsZero():
-				tooOld++
+			case !freshAgentProof(st.HeartbeatProof(ep), ep.LastSeenAt, now):
+				stale++
+			case renewal == "offered":
+				unconfirmed++
 			default:
-				notInstalling++
+				noOffer++
 			}
-		case left < window && !st.OfferedAt.IsZero():
+		case assessment == "renewal_due" && renewal == "offered":
 			renewingRes = append(renewingRes, res)
 		}
 	}
@@ -338,35 +433,35 @@ func (s *Server) agentCertFinding(now time.Time) (feedFinding, error) {
 		for _, d := range due {
 			resources = append(resources, d.res)
 		}
-		head := plural(len(due), "agent certificate", "agent certificates") + " not renewed"
+		head := plural(len(due), "last observed agent certificate needs review", "last observed agent certificates need review")
 		if expired > 0 {
 			head += fmt.Sprintf(", %d already expired", expired)
 		}
 		var parts []string
-		if offline > 0 {
-			parts = append(parts, plural(offline, "machine offline (renews when back; re-enrol it if it cannot reconnect)", "machines offline (renew when back; re-enrol any that cannot reconnect)"))
+		if stale > 0 {
+			parts = append(parts, fmt.Sprintf("%d without recent proof (check on reconnect)", stale))
 		}
-		if tooOld > 0 {
-			parts = append(parts, fmt.Sprintf("%d on an agent too old to renew (update it)", tooOld))
+		if noOffer > 0 {
+			parts = append(parts, fmt.Sprintf("%d without a pending offer (check renewal support)", noOffer))
 		}
-		if notInstalling > 0 {
-			parts = append(parts, fmt.Sprintf("%d sent a new one that did not install (see its agent log)", notInstalling))
+		if unconfirmed > 0 {
+			parts = append(parts, fmt.Sprintf("%d with an unconfirmed offer (check the agent log)", unconfirmed))
 		}
-		msg := head + ": " + strings.Join(parts, "; ")
+		msg := head + ". " + strings.Join(parts, ", ")
 		return s.feedFinding(now, uid, title, ocsfSevMedium, ocsfStatusNew, msg+unknownNote, uniqueResources(resources, unknownRes), unmapped), nil
 	}
 	if next.notAfter.IsZero() {
 		// Nothing to warn about yet, and nothing known: each agent's next
 		// heartbeat records its certificate. Said as unknown, not as fine.
-		msg := "No expiry known yet: agents report their certificate when they next connect, nothing to do"
+		msg := "No certificate expiry known yet. Check the next authenticated heartbeat"
 		if len(unknown) > 0 {
 			msg += fmt.Sprintf(" (%s)", plural(len(unknown), "endpoint", "endpoints"))
 		}
 		return s.feedFinding(now, uid, title, ocsfSevInformational, ocsfStatusResolved, msg, unknownRes, unmapped), nil
 	}
-	msg := fmt.Sprintf("Agent certificates renew by themselves %d days before expiry; the next expires in %d days", int(window.Hours()/24), daysLeft(next.notAfter, now))
+	msg := fmt.Sprintf("Renewal starts %d days before expiry. The next observed certificate expires in %d days", int(window.Hours()/24), daysLeft(next.notAfter, now))
 	if len(renewingRes) > 0 {
-		msg += fmt.Sprintf("; renewal sent to %s", plural(len(renewingRes), "endpoint", "endpoints"))
+		msg += fmt.Sprintf("; renewal offered to %s", plural(len(renewingRes), "endpoint", "endpoints"))
 	}
 	resources := uniqueResources(append([]feedResource{next.res}, renewingRes...), unknownRes)
 	return s.feedFinding(now, uid, title, ocsfSevInformational, ocsfStatusResolved, msg+unknownNote, resources, unmapped), nil

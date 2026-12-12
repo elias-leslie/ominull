@@ -233,7 +233,7 @@ func TestAgentCertFeedWarnsWhenRenewalStalls(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if f.SeverityID != ocsfSevInformational || f.StatusID != ocsfStatusResolved || !strings.Contains(f.Message, "next expires in 300 days") {
+	if f.SeverityID != ocsfSevInformational || f.StatusID != ocsfStatusResolved || !strings.Contains(f.Message, "next observed certificate expires in 300 days") {
 		t.Fatalf("healthy fleet: %+v", f)
 	}
 	if unknown, _ := f.Unmapped["unknown"].([]string); len(unknown) != 3 {
@@ -246,7 +246,7 @@ func TestAgentCertFeedWarnsWhenRenewalStalls(t *testing.T) {
 	}
 	// The due machine comes first, then the ones with no expiry known, each once.
 	if f.SeverityID != ocsfSevMedium || f.StatusID != ocsfStatusNew || len(f.Resources) != 3 || f.Resources[0].UID != "windows-stale" ||
-		f.Message != "1 agent certificate not renewed: 1 on an agent too old to renew (update it); 2 endpoints have not shown a certificate yet" {
+		f.Message != "1 last observed agent certificate needs review. 1 without a pending offer (check renewal support); 2 endpoints have not shown a certificate yet" {
 		t.Fatalf("stalled renewal: %q %+v", f.Message, f.Resources)
 	}
 	// Each due machine is counted once, by what it needs.
@@ -254,8 +254,8 @@ func TestAgentCertFeedWarnsWhenRenewalStalls(t *testing.T) {
 	_ = store.RecordAgentCertSeen("linux-failing", now.Add(10*24*time.Hour), "d", now)
 	_ = store.MarkAgentCertOffered("linux-failing", now.Add(-time.Hour))
 	f, _ = srv.agentCertFinding(now)
-	want := "3 agent certificates not renewed, 1 already expired: 1 machine offline (renews when back; re-enrol it if it cannot reconnect); " +
-		"1 on an agent too old to renew (update it); 1 sent a new one that did not install (see its agent log)"
+	want := "3 last observed agent certificates need review, 1 already expired. 1 without recent proof (check on reconnect), " +
+		"1 without a pending offer (check renewal support), 1 with an unconfirmed offer (check the agent log)"
 	if f.Message != want || strings.Contains(f.Message, "windows-") || len(f.Resources) != 3 || f.Resources[0].UID != "windows-off" {
 		t.Fatalf("got %q\nwant %q", f.Message, want)
 	}
@@ -284,7 +284,7 @@ func TestAgentCertFeedNamesUnknownAndRenewingHosts(t *testing.T) {
 		}
 	}
 	f, _ := srv.agentCertFinding(now)
-	if f.StatusID != ocsfStatusResolved || f.Message != "No expiry known yet: agents report their certificate when they next connect, nothing to do (3 endpoints)" || len(f.Resources) != 3 {
+	if f.StatusID != ocsfStatusResolved || f.Message != "No certificate expiry known yet. Check the next authenticated heartbeat (3 endpoints)" || len(f.Resources) != 3 {
 		t.Fatalf("nothing recorded yet: %q", f.Message)
 	}
 	_ = store.RecordAgentCertSeen("desk", now.Add(300*24*time.Hour), "a", now)
@@ -292,7 +292,7 @@ func TestAgentCertFeedNamesUnknownAndRenewingHosts(t *testing.T) {
 	_ = store.MarkAgentCertOffered("server", now.Add(-10*time.Minute))
 	f, _ = srv.agentCertFinding(now)
 	// server is both the next to expire and the one renewing: listed once.
-	want := "Agent certificates renew by themselves 60 days before expiry; the next expires in 50 days; renewal sent to 1 endpoint; 1 endpoint has not shown a certificate yet"
+	want := "Renewal starts 60 days before expiry. The next observed certificate expires in 50 days; renewal offered to 1 endpoint; 1 endpoint has not shown a certificate yet"
 	if f.StatusID != ocsfStatusResolved || f.Message != want || len(f.Resources) != 2 || f.Resources[1].UID != "laptop" {
 		t.Fatalf("got %q\nwant %q", f.Message, want)
 	}
@@ -323,5 +323,97 @@ func TestAgentCertNeverOfferedWithoutTLS(t *testing.T) {
 	srv.Handler().ServeHTTP(w, r)
 	if strings.Contains(w.Body.String(), "client_certificate") {
 		t.Fatal("a private key went out over a connection without TLS")
+	}
+}
+
+func TestAgentCertAssessmentEvidence(t *testing.T) {
+	srv, store, credential := setupCertEndpoint(t, "device")
+	defer store.Close()
+	now := time.Now().UTC()
+	for _, ep := range []storage.Endpoint{
+		{ID: "pending", DriverVersion: "enrolling", Status: "offline", LastSeenAt: now},
+		{ID: "old", Status: "online", LastSeenAt: now.Add(-24 * time.Hour)},
+		{ID: "retired", Status: "retired"},
+	} {
+		if err := store.UpsertEndpoint(ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.SetEndpointCertCN("pending", "pending"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordAgentCertSeen("old", now.Add(-time.Hour), "a", now.Add(-24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetSetting(agentCertRenewDaysSetting, "20"); err != nil {
+		t.Fatal(err)
+	}
+	get := func() map[string]map[string]any {
+		t.Helper()
+		r := httptest.NewRequest(http.MethodGet, "/api/v1/endpoints/cert-renewal", nil)
+		r.Header.Set("X-API-Key", "mock_admin_token")
+		w := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(w, r)
+		var body struct {
+			RenewDays    int              `json:"renew_days"`
+			Certificates []map[string]any `json:"certificates"`
+		}
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.RenewDays != 20 || len(body.Certificates) != 3 {
+			t.Fatalf("expected all three current endpoints, got %d %s", w.Code, w.Body.String())
+		}
+		rows := map[string]map[string]any{}
+		for _, row := range body.Certificates {
+			rows[row["endpoint_id"].(string)] = row
+			if row["action"] == nil || row["action"] == "" {
+				t.Errorf("missing guidance: %v", row)
+			}
+		}
+		return rows
+	}
+	rows := get()
+	if r := rows["pending"]; r["proof"] != "unknown" || r["assessment"] != "unknown" || r["days_left"] != nil || r["fresh"] != false {
+		t.Fatalf("enrollment alone proved a certificate: %v", r)
+	}
+	if r := rows["old"]; r["assessment"] != "expired" || r["fresh"] != false || r["days_left"] != float64(-1) {
+		t.Fatalf("old evidence: %v", r)
+	}
+	agentHeartbeat(t, srv, credential, "device", nil, true)
+	if r := get()["device"]; r["proof"] != "credential_only" || r["assessment"] != "unknown" || r["fresh"] != true || r["renewal_capable"] != true {
+		t.Fatalf("credential-only heartbeat: %v", r)
+	}
+	leaf := fakeAgentLeaf("device", now.Add(-350*24*time.Hour), now.Add(15*24*time.Hour))
+	agentHeartbeat(t, srv, credential, "device", leaf, false)
+	if r := get()["device"]; r["proof"] != "verified" || r["assessment"] != "renewal_due" || r["renewal_capable"] != false {
+		t.Fatalf("custom renewal window: %v", r)
+	}
+	agentHeartbeat(t, srv, credential, "device", nil, true)
+	if r := get()["device"]; r["proof"] != "credential_only" || r["seen_at"] == nil || r["not_after"] == nil || r["fresh"] != true {
+		t.Fatalf("credential-only heartbeat lost or misrepresented historical proof: %v", r)
+	}
+}
+
+func TestAgentCertWindowAndRenewalEvidence(t *testing.T) {
+	now := time.Now().UTC()
+	window := 21 * 24 * time.Hour
+	for remaining, want := range map[time.Duration]string{
+		window: "valid", window - time.Second: "renewal_due", window / 2: "renewal_due",
+		window/2 - time.Second: "expiring", time.Second: "expiring", 0: "expired",
+	} {
+		st := storage.AgentCertState{SeenAt: now, NotAfter: now.Add(remaining)}
+		if got := agentCertAssessment(st, now, window); got != want {
+			t.Errorf("remaining %s: got %q want %q", remaining, got, want)
+		}
+	}
+	st := storage.AgentCertState{RenewRequestedAt: now.Add(-time.Minute), SeenAt: now, IssuedAt: now.Add(-time.Hour)}
+	if got := agentCertRenewalState(st); got != "requested" {
+		t.Fatalf("old leaf satisfied a request: %q", got)
+	}
+	st.OfferedAt = now.Add(-time.Second)
+	if got := agentCertRenewalState(st); got != "offered" {
+		t.Fatalf("old leaf satisfied an offer: %q", got)
+	}
+	st.IssuedAt = now.Truncate(time.Second)
+	if got := agentCertRenewalState(st); got != "replaced" {
+		t.Fatalf("new leaf missed: %q", got)
 	}
 }

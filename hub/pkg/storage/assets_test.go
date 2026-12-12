@@ -60,7 +60,8 @@ func TestDiscoverySurvivesRestart(t *testing.T) {
 	if a.Vendor != "Synology Inc." || a.Category != "Storage / NAS" {
 		t.Errorf("rehydrated asset lost its claims: vendor=%q category=%q", a.Vendor, a.Category)
 	}
-	if len(a.Ports) != 1 || a.Ports[0].Port != 445 {
+	if a.IdentityStatus != "inferred" || a.AgentProof != "unknown" || a.PortsObservedIP != a.IP ||
+		a.PortsObservedAt == nil || !a.PortsObservedAt.Equal(seen) || len(a.Ports) != 1 || a.Ports[0].Port != 445 {
 		t.Errorf("rehydrated asset lost its ports: %+v", a.Ports)
 	}
 }
@@ -150,7 +151,7 @@ func TestHistoricalInferenceCannotBecomeCurrentIdentity(t *testing.T) {
 	if !ok {
 		t.Fatal("inference did not create an asset for a host nothing else knows")
 	}
-	if a.Role != "" || a.Rationale != "" {
+	if a.IdentityStatus != "unknown" || a.Role != "" || a.Rationale != "" {
 		t.Fatalf("historical inference became current identity: role=%q rationale=%q", a.Role, a.Rationale)
 	}
 
@@ -159,7 +160,7 @@ func TestHistoricalInferenceCannotBecomeCurrentIdentity(t *testing.T) {
 	}
 	assets, _ = store.ListAssets("")
 	a, _ = findAsset(assets, "10.0.4.12")
-	if a.Role != "file-server" {
+	if a.IdentityStatus != "operator" || a.Role != "file-server" {
 		t.Errorf("operator correction did not become current identity: %q", a.Role)
 	}
 	if inf, ok := claimFor(a, FieldRole, SourceInferred); !ok || inf.Winner {
@@ -362,5 +363,85 @@ func TestRegistryRefreshPreservesAuthorityAndObservation(t *testing.T) {
 	count, err = s.RefreshRegistryVendorClaims("test-registry", func(string) string { t.Fatal("same revision rebuilt"); return "" })
 	if err != nil || count != 0 {
 		t.Fatalf("idempotence: %d %v", count, err)
+	}
+}
+
+func TestAssetEndpointIdentitySurvivesMissingAndSharedAddresses(t *testing.T) {
+	s := openStore(t, filepath.Join(t.TempDir(), "identity.db"))
+	defer s.Close()
+	now := time.Now().UTC()
+	upsert := func(id, ip string) {
+		t.Helper()
+		if err := s.UpsertEndpoint(Endpoint{ID: id, TenantID: id, Hostname: id, IP: ip, LastSeenAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(id string) {
+		t.Helper()
+		rows, err := s.ListAssets(id)
+		if err != nil || len(rows) != 1 || rows[0].AgentEndpointID != id || rows[0].Hostname != id || len(rows[0].Ports) != 0 {
+			t.Fatalf("endpoint %s lost its own asset: %+v %v", id, rows, err)
+		}
+	}
+	upsert("one", "")
+	upsert("two", "")
+	check("one")
+	check("two")
+	upsert("three", "10.0.0.8")
+	upsert("four", "10.0.0.8")
+	check("three")
+	check("four")
+	if _, err := s.GetAsset("10.0.0.8"); err == nil {
+		t.Fatal("ambiguous address resolved to a single endpoint")
+	}
+	if err := s.UpsertAssetFromScan("10.0.0.8", "", "", "ambiguous", "", "", "", .8, []AssetPort{{Port: 443}}, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"three", "four"} {
+		rows, err := s.ListAssets(id)
+		if err != nil || len(rows) != 1 || len(rows[0].Ports) != 0 {
+			t.Fatalf("shared address attributed to %s: %+v %v", id, rows, err)
+		}
+	}
+	upsert("three", "10.0.0.9")
+	upsert("five", "10.0.0.8")
+	if err := s.BackfillAssetsFromEndpoints(); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"one", "two", "three", "four", "five"} {
+		check(id)
+	}
+}
+
+func TestAssetEvidenceDoesNotRegressOrRefreshOnOtherSources(t *testing.T) {
+	s := openStore(t, filepath.Join(t.TempDir(), "evidence.db"))
+	defer s.Close()
+	now := time.Now().UTC()
+	const ip, mac = "10.0.0.7", "00:11:22:33:44:55"
+	observe := func(at time.Time, host string, ports []AssetPort) {
+		t.Helper()
+		if err := s.UpsertAssetFromScan(ip, mac, "", host, "", "", "", .8, ports, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	observe(now, "current", []AssetPort{{Port: 443}})
+	observe(now.Add(time.Minute), "", nil) // identity only
+	if err := s.upsertRouterLease("router", ip, mac, "", "lease", nil, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	observe(now.Add(-time.Hour), "old", []AssetPort{{Port: 80}})
+	a, err := s.GetAsset(ip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := claimFor(*a, FieldHostname, SourceScan)
+	if !a.LastSeenAt.Equal(now.Add(time.Hour)) || c.Value != "current" || len(a.Ports) != 1 || a.Ports[0].Port != 443 {
+		t.Fatalf("replay replaced evidence: %+v", a)
+	}
+	observe(now.Add(2*time.Hour), "", []AssetPort{})
+	observe(now.Add(90*time.Minute), "", []AssetPort{{Port: 80}})
+	a, err = s.GetAsset(ip)
+	if err != nil || len(a.Ports) != 0 {
+		t.Fatalf("older observation resurrected a port: %+v %v", a, err)
 	}
 }
