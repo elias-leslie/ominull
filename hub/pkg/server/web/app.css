@@ -2368,22 +2368,13 @@ input[type="url"] {
   white-space: pre;
 }
 
-/* Installer setup is a short decision followed by usable output. Keep the
-   assignment fields aligned, hide irrelevant campaign controls completely,
-   and leave the generated script collapsed unless an operator wants to audit
-   it. */
-.installer-paths {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: var(--s-3);
-  align-items: center;
-  padding: var(--s-3);
-  border: 1px solid var(--line);
-  border-radius: var(--r-b);
-  background: var(--raised);
+.push-command {
+  display: block;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: var(--s-2) 0;
 }
 
-.installer-paths h3,
 .installer-section h3,
 .installer-result h3 {
   font-family: var(--f-cond);
@@ -2459,12 +2450,10 @@ input[type="url"] {
     max-height: calc(100vh - 2 * var(--s-2));
   }
 
-  .installer-paths,
   .installer-grid {
     grid-template-columns: 1fr;
   }
 
-  .installer-paths .btn,
   .installer-result-head .btn {
     width: 100%;
     justify-content: center;

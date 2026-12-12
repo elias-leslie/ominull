@@ -818,6 +818,8 @@
           agent_endpoint_id: ep.id, tenant_id: ep.tenant_id, location_id: ep.location_id,
           ip: ep.ip, mac: ep.mac || (sc ? sc.mac : ""), subnet: "",
           first_seen_at: ep.created_at, last_seen_at: ep.last_seen_at,
+          identity_status: "verified", agent_proof: "verified", agent_proof_at: ep.last_seen_at,
+          ports_observed_at: sc && sc.last_seen, ports_observed_ip: sc && sc.ip,
           ports: sc ? sc.open_ports : [], claims: claims
         }));
       });
@@ -830,7 +832,7 @@
           agent_endpoint_id: "", tenant_id: "default", location_id: "",
           ip: sc.ip, mac: sc.mac, subnet: "10.0.4.0/24",
           first_seen_at: sc.last_seen, last_seen_at: sc.last_seen,
-          ports: sc.open_ports,
+          ports: sc.open_ports, ports_observed_at: sc.last_seen, ports_observed_ip: sc.ip, identity_status: "inferred",
           claims: [
             demoClaim("hostname", "scan", sc.hostname, sc.confidence, "reverse lookup during probe", sc.last_seen),
             demoClaim("os", "scan", sc.os_guess, sc.confidence, "TTL and application-delta fingerprint", sc.last_seen),
@@ -1550,6 +1552,13 @@
           try { resolve(demoMutate(base, body, path, method)); } catch (e) { reject(e); }
           return;
         }
+        if (base === "/api/v1/endpoints/cert-renewal") {
+          resolve({ certificates: state.assets.filter(function (a) { return a.endpoint; }).map(function (a) {
+            return { endpoint_id: a.endpoint.id, proof: a.agentProof, fresh: a.online, seen_at: a.proofAt,
+              assessment: "unknown", renewal: "none", action: "The demo has no certificate expiry dates." };
+          }) });
+          return;
+        }
         if (base === "/api/v1/baseline/endpoint") {
           resolve(demoBaselineFor(path));
           return;
@@ -2162,7 +2171,7 @@
       agent: !!a.agent_endpoint_id,
       // Historical router leases also used source=scan. A claim alone cannot
       // establish a probe; persisted port observations can.
-      scan: arrayOf(a.ports).length ? (claimGrade(scanClaim) || "partial") : false,
+      scan: a.ports_observed_at || arrayOf(a.ports).length ? (claimGrade(scanClaim) || "partial") : false,
       router: arrayOf(a.claims).some(function (c) { return c.source === "router"; }),
       operator: !!bestClaim(a, "role", "operator") || !!bestClaim(a, "category", "operator")
     };
@@ -2194,8 +2203,14 @@
 
     var rows = graph.map(function (a) {
       var ep = a.agent_endpoint_id ? epById[a.agent_endpoint_id] : null;
-      var loc = ep ? locationOf[ep.location_id] : null;
-      var ten = ep ? tenantOf[ep.location_id] : null;
+      if (ep && a.tenant_id && ep.tenant_id && a.tenant_id !== ep.tenant_id) ep = null;
+      var locID = a.location_id || (ep && ep.location_id);
+      var loc = locationOf[locID];
+      var ten = tenantOf[locID];
+      var scan = scanByIP[a.ports_observed_ip || a.ip];
+      if (scan && ((scan.agent_endpoint_id && scan.agent_endpoint_id !== a.agent_endpoint_id) ||
+          (scan.mac && a.mac && scan.mac.toLowerCase() !== a.mac.toLowerCase()) ||
+          (a.identity_kind === "endpoint" && scan.agent_endpoint_id !== a.agent_endpoint_id))) scan = null;
       var ev = evidenceOf(a);
 
       var seen = parseTime(a.last_seen_at);
@@ -2232,14 +2247,19 @@
         vendor: a.vendor || "",
         identity: identityBits.join(" \u00b7 "),
         tenantId: a.tenant_id || "",
-        tenantName: ten ? ten.name : (ep ? (ep.tenant_id || "Unassigned") : "Unassigned"),
-        locationId: a.location_id || "",
-        locationName: ep ? (ep.location_name || (loc ? loc.name : "Unassigned"))
-          : "Unassigned Devices",
+        tenantName: (ten && ten.name) || a.tenant_id || (ep && ep.tenant_id) || "Unassigned",
+        locationId: locID || "",
+        locationName: (loc && loc.name) || (ep && ep.location_name) || (ep ? "Unassigned" : "Unassigned Devices"),
         subnet: a.subnet || (loc ? loc.subnet_cidr : ""),
         evidence: ev,
         endpoint: ep,
-        scan: scanByIP[a.ip] || null,
+        scan: scan || null,
+        identityStatus: a.identity_status || "unknown",
+        agentProof: a.agent_proof || "unknown",
+        proofAt: parseTime(a.agent_proof_at),
+        agentIP: a.agent_ip,
+        portsAt: parseTime(a.ports_observed_at),
+        portsIP: a.ports_observed_ip,
         claims: arrayOf(a.claims),
         role: a.role || "",
         roleConf: Number(a.role_confidence) || 0,
@@ -2287,7 +2307,7 @@
     quarantined: { label: "Hub isolation or mesh", test: function (a) { return a.isolated || a.meshed; } },
     outdated: { label: "Agent outdated", test: function (a) { return a.stale; } },
     risky: { label: "Risky ports", test: function (a) { return a.riskyPorts > 0; } },
-    keyonly: { label: "No client cert", test: function (a) { return a.evidence.agent && !(a.endpoint && a.endpoint.cert_cn); } },
+    keyonly: { label: "Credential only", test: function (a) { return a.agentProof === "credential_only"; } },
     offline: { label: "Offline", test: function (a) { return a.evidence.agent && !a.online; } },
     hostlocked: { label: "Host-locked", test: function (a) { var t = a.endpoint && lockRow(a.endpoint.id); return !!(t && t.host_authority); } },
     isomismatch: { label: "Isolation mismatch", test: function (a) { var t = a.endpoint && lockRow(a.endpoint.id); return !!(t && t.disagrees); } }
@@ -2325,11 +2345,7 @@
       offline: count(function (x) { return x.evidence.agent && !x.online; }),
       hostlocked: count(FILTERS.hostlocked.test),
       isomismatch: state.fleetTrust ? count(FILTERS.isomismatch.test) : null,
-      /* A new agent can report with its unique device credential before direct
-         native mTLS is enabled. This is the number still missing the extra
-         certificate proof before --client-certs required is safe. */
-      /* Named to match the filter id. */
-      keyonly: count(function (x) { return x.evidence.agent && !(x.endpoint && x.endpoint.cert_cn); })
+      keyonly: count(FILTERS.keyonly.test)
     };
   }
 
@@ -2634,11 +2650,12 @@
 
   function isolationFailure(action, target, e) {
     var refused = e.status >= 400 && e.status < 500 && e.status !== 408;
-    var done = arrayOf(e.body && e.body.isolated);
+    var released = e.body && e.body.released;
+    var done = arrayOf(released || (e.body && e.body.isolated));
     openSheet(action + (refused ? " refused" : " result uncertain"), h("div", { cls: "stack isolation-evidence" },
       h("b", { text: target }),
       h("p", { cls: "note note-crit", role: "alert", text: e.message }),
-      done.length ? h("p", { text: "Hub recorded isolation for " + done.join(", ") + ". Check each agent report." }) : null,
+      done.length ? h("p", { text: "Hub recorded " + (released ? "release" : "isolation") + " for " + done.join(", ") + ". Check each agent report." }) : null,
       h("p", { text: refused ? "Review the reason before trying again." : "Check the hub setting and agent report before retrying." })),
       [h("button", { cls: "btn", type: "button", text: "Close", on: { click: closeSheet } })]);
     refresh();
@@ -3148,7 +3165,7 @@
       ports.appendChild(h("span", { cls: "port", "data-risk": p.risk_level || "LOW", text: p.port + (p.service ? " " + p.service : "") }));
     });
     if (sorted.length > 12) ports.appendChild(h("span", { cls: "dim-3", text: "+" + (sorted.length - 12) + " more" }));
-    if (!sorted.length) ports.appendChild(h("span", { cls: "dim-3", text: sc ? "No open ports seen." : "Not scanned yet." }));
+    if (!sorted.length) ports.appendChild(h("span", { cls: "dim-3", text: asset.portsAt ? "No open ports observed." : "No port observations." }));
     var exposureCol = h("div", {}, h("h4", { text: "Exposure" }), ports);
     var weak = sc ? arrayOf(sc.weakpoints) : [];
     if (weak.length) {
@@ -3328,10 +3345,7 @@
 
     var agentCell;
     if (asset.endpoint) {
-      var cn = asset.endpoint.cert_cn || "";
-      agentCell = h("span", { cls: "uf uf-g1",
-        title: cn ? "Last reported under client certificate “" + cn + "”"
-          : "Reports with its device credential; no client certificate was seen on the last heartbeat." },
+      agentCell = h("span", { cls: "uf uf-g1", title: proofLabel(asset.agentProof) + (asset.proofAt ? " · " + stampText(asset.proofAt) : "") },
         h("span", { cls: "ver", "data-stale": asset.stale ? "true" : "false", text: shortVersion(asset.endpoint.driver_version) }),
         asset.stale ? chip("warn", "outdated") : null);
     } else {
@@ -3343,7 +3357,7 @@
     var exposure = asset.ports.length
       ? h("span", { cls: "uf uf-g1" }, h("span", { cls: "ago", text: asset.ports.length + (asset.ports.length === 1 ? " port" : " ports") }),
         asset.riskyPorts ? chip("warn", asset.riskyPorts + " risky") : null)
-      : h("span", { cls: "dim-3", text: asset.scan ? "No open ports" : "Not scanned" });
+      : h("span", { cls: "dim-3", text: asset.portsAt ? "None observed" : "Unknown" });
 
     /* Cell order: select · Asset · Address · State · Agent · Exposure · Last seen · menu */
     return h("tr", {
@@ -3478,7 +3492,7 @@
     ];
     var problems = [["offline", "Offline", stats.offline, "warn"], ["quarantined", "Hub isolation or mesh", stats.quarantined, "crit"],
       ["outdated", "Agent outdated", stats.outdated, "warn"], ["risky", "Risky ports", stats.risky, "warn"],
-      ["keyonly", "No client cert", stats.keyonly, "warn"], ["isomismatch", "Isolation mismatch", stats.isomismatch, "crit"],
+      ["keyonly", FILTERS.keyonly.label, stats.keyonly, "warn"], ["isomismatch", "Isolation mismatch", stats.isomismatch, "crit"],
       ["hostlocked", "Host-locked", stats.hostlocked, ""]].map(function (f) {
       return chipBtn(f[0], f[1], f[2], f[3], !!state.filters[f[0]], function () { setFilter(f[0], !state.filters[f[0]]); });
     });
@@ -3496,7 +3510,7 @@
   var ASSET_HELP = "Click a row to see its facts, open ports and actions; Open full view has everything else. " +
     "The three bars after a name show who knows the machine: agent (green), scan (amber), router lease (blue). " +
     "Host-locked machines run only scripts signed by a key pinned on them; Isolation mismatch means the hub and the agent disagree about isolation. " +
-    "No client cert means the agent reports with its device credential but has not shown a client certificate yet. " +
+    "Credential only means the last heartbeat used the device credential without a verified client certificate. " +
     "Keys: j and k move, Enter opens, i isolates, r rescans; Ctrl or Shift plus click selects several.";
 
   function renderAssets() {
@@ -3603,6 +3617,7 @@
 
     var scanning = !!(state.scanStatus && state.scanStatus.status === "running");
     var tools = pageTools(needsYouBar(), h("div", { cls: "row-acts" },
+      IS_ADMIN ? h("button", { cls: "btn", type: "button", text: "Certificates", on: { click: function () { openCertificates(); } } }) : null,
       h("button", { cls: "btn", type: "button", disabled: READ_ONLY, title: READ_ONLY ? "Read-only access" : "Find devices on a subnet",
         on: { click: openSweepModal } },
         icon("i-sweep", true), h("span", { cls: "sweep-dot" + (scanning ? " scanning" : "") }),
@@ -5393,11 +5408,12 @@
   function fillLocationOptions(select, tenantID) {
     var previous = select.value;
     select.textContent = "";
-    select.appendChild(h("option", { value: "", text: "—" }));
+    select.appendChild(h("option", { value: "", text: "Client default" }));
     arrayOf(state.locations).forEach(function (location) {
       if (location.tenant_id && location.tenant_id !== tenantID) return;
       select.appendChild(h("option", { value: location.id, text: location.name || location.id }));
     });
+    if (select.options.length === 2) select.options[0].text = "Default · " + select.options[1].text;
     if (previous && select.querySelector('option[value="' + cssEscape(previous) + '"]')) select.value = previous;
   }
 
@@ -5469,11 +5485,6 @@
     profileHours.value = "8";
     var profileMaxUses = h("input", { type: "text", inputmode: "numeric", placeholder: "No limit" });
 
-    /* Opened from "Install Agent (N)" with the selected hosts. The button
-       counted them and then called this with no arguments at all, so the
-       label promised a bulk operation and the sheet performed a generic
-       single-computer one. N unmanaged hosts is a campaign with an install
-       cap of N - the machinery for that was already here and unreachable. */
     var preHosts = arrayOf(pre.hosts);
     if (preHosts.length > 1) {
       profileKind.value = "campaign";
@@ -5639,24 +5650,55 @@
       });
     };
 
-    var intro = h("p", { cls: "why", text: "Prepare a platform-correct installer for one computer, an expiring rollout, or a protected GPO/MDM deployment. Every installed agent receives its own device credential and client certificate." });
     var selectionNote = preHosts.length > 1
       ? h("p", { cls: "note note-ok", text: "Prepared for " + preHosts.length + " selected host(s): "
           + preHosts.slice(0, 6).join(", ") + (preHosts.length > 6 ? ", and " + (preHosts.length - 6) + " more" : "")
           + ". One code, capped at " + preHosts.length + " installs." })
       : null;
-    var lanPath = h("section", { cls: "installer-paths" },
-        h("div", {},
-          h("h3", { text: "Installing computers from the same LAN?" }),
-          h("p", { cls: "why", text: "Allow the LAN temporarily, then open the hub's /install page on each workstation to download its installer." })),
-        h("button", { cls: "btn", type: "button", text: "Set up LAN installs", on: { click: function () { closeSheet(); openSelfServiceSheet(); } } }));
+    var lanPath = h("div", { cls: "form-row" },
+      h("button", { cls: "btn", type: "button", text: "Set up LAN installs", on: { click: function () { closeSheet(); openSelfServiceSheet(); } } }),
+      h("span", { cls: "why", text: "Temporarily allow computers on a trusted LAN to use /install." }));
     var targetSection = h("section", { cls: "installer-section" },
         h("h3", { text: "1 · Target and assignment" }),
         h("div", { cls: "installer-grid" }, platformField, tenantField, locationField, roleField, endpointField));
     var profileSection = h("section", { cls: "installer-section" },
         h("h3", { text: "2 · Enrollment lifetime" }),
         h("div", { cls: "installer-grid" }, profileField, hoursField, maxUsesField, profileHelp));
-    setupBlocks = [intro, selectionNote, lanPath, targetSection, profileSection].filter(Boolean);
+    var siteName = h("input", { type: "text", "aria-label": "New location name", placeholder: "New location name" });
+    var addSite = h("button", { type: "button", cls: "btn", text: "Add location", on: { click: function () {
+      if (!siteName.value.trim()) { siteName.focus(); return; }
+      addSite.disabled = tenant.disabled = renderButton.disabled = true;
+      request("/api/v1/locations", "POST", { name: siteName.value.trim(), tenant_id: tenant.value }).then(function (site) {
+        state.locations.push(site);
+        fillLocationOptions(location, tenant.value);
+        location.value = site.id;
+        siteName.value = "";
+        showPush();
+        out.textContent = "Location added.";
+      }).catch(function (err) { out.textContent = "Could not add the location. " + err.message; })
+        .finally(function () { addSite.disabled = tenant.disabled = renderButton.disabled = false; });
+    } } });
+    var siteForm = h("div", { cls: "form-row" }, siteName, addSite);
+    targetSection.appendChild(siteForm);
+    controls.push(siteName, addSite);
+    var push = h("code", { cls: "cmd push-command" });
+    function showPush() {
+      siteForm.hidden = !IS_ADMIN || state.demo || location.options.length > 1 || !!(resources["/api/v1/locations"] || {}).error;
+      var linux = platform.value === "linux";
+      var quote = function (v) { return "'" + v.replace(/'/g, "'\\''") + "'"; };
+      push.textContent = "ominullctl enrol push --platform " + platform.value + " --tenant-id " + quote(tenant.value) +
+        (location.value ? " --location " + quote(location.value) : "") + " --role " + quote(role.value) +
+        (linux ? " --sudo user@HOST" : " admin@HOST");
+    }
+    [platform, tenant, location, role].forEach(function (el) { el.addEventListener("change", showPush); });
+    showPush();
+    var ssh = IS_ADMIN ? h("details", { cls: "script-review" },
+      h("summary", { text: "Push to one computer over SSH" }),
+      h("p", { cls: "why", text: "Use the hub CLI with administrator access and a known SSH host. Replace the login and HOST. Linux needs passwordless sudo or root without --sudo. Windows needs an administrator." }),
+      push,
+      h("button", { type: "button", cls: "btn mini", text: "Copy command", on: { click: function () { copyText(push.textContent, "the push command"); } } }),
+      h("p", { cls: "why", text: "Push uses the assignment above and creates its own one-use invitation for the remote hostname. Check the first heartbeat and traffic in Assets." })) : null;
+    setupBlocks = [selectionNote, targetSection, ssh, profileSection, lanPath].filter(Boolean);
     var body = h("div", { cls: "stack" }, setupBlocks, out);
 
     renderButton = h("button", { cls: "btn btn-primary", type: "button", text: "Generate install options", on: { click: render } });
@@ -5669,7 +5711,6 @@
 
     profileKind.addEventListener("change", syncProfile);
     syncProfile();
-    out.appendChild(h("p", { cls: "why", text: "Nothing is created until you generate the install options." }));
   }
 
   function enrollmentProfileState(profile) {
@@ -8578,6 +8619,69 @@
     "signature": "a weighted match against the signature catalogue"
   };
 
+  function proofLabel(proof) {
+    return proof === "verified" ? "Client certificate verified" : proof === "credential_only" ? "Device credential only" : "No verified heartbeat";
+  }
+
+  function openCertificates(endpointID) {
+    var path = "/api/v1/endpoints/cert-renewal", selected = endpointID;
+    var body = h("div", { cls: "stack", "aria-live": "polite" });
+    var refresh = h("button", { type: "button", cls: "btn", text: "Refresh", on: { click: load } });
+    function detail(c) {
+      var pending = c.renewal === "requested" || c.renewal === "offered";
+      var panel = h("div", { cls: "stack" },
+        h("dl", { cls: "kv" },
+          h("dt", { text: "Endpoint" }), h("dd", { text: c.endpoint_id }),
+          h("dt", { text: "Heartbeat" }), h("dd", { text: proofLabel(c.proof) + (c.fresh ? "" : " · no current proof") }),
+          h("dt", { text: "Verified" }), h("dd", {}, c.seen_at ? stamp(parseTime(c.seen_at)) : "Unknown"),
+          h("dt", { text: "Expiry" }), h("dd", {}, (c.assessment || "unknown").replace(/_/g, " "), c.not_after ? " · " : "", c.not_after ? stamp(parseTime(c.not_after)) : null),
+          h("dt", { text: "Renewal" }), h("dd", { text: c.renewal || "unknown" })),
+        h("p", { cls: "why", text: c.action }));
+      if (!state.demo && !pending && c.renewal_capable !== false) {
+        var renew = h("button", { type: "button", cls: "btn", text: "Request renewal", on: { click: function () {
+          renew.disabled = refresh.disabled = true;
+          request(path, "POST", { endpoint_id: c.endpoint_id }).then(function () {
+            c.renewal = "requested";
+            c.action = "Awaiting the next agent report.";
+            panel.replaceWith(detail(c));
+          }).catch(function (err) {
+            renew.textContent = "Request unconfirmed";
+            panel.appendChild(h("p", { role: "alert", cls: "note note-crit", text: err.message + " Refresh to check before retrying." }));
+          }).finally(function () { refresh.disabled = false; });
+        } } });
+        panel.appendChild(renew);
+      }
+      return panel;
+    }
+    function load() {
+      refresh.disabled = true;
+      body.textContent = "Checking client certificates…";
+      if (resources[path]) resources[path].retryAt = 0;
+      request(path).then(function (data) {
+        var rows = arrayOf(data.certificates);
+        if (endpointID) rows = rows.filter(function (c) { return c.endpoint_id === endpointID; });
+        if (!rows.length) { body.textContent = endpointID ? "No certificate record for this endpoint." : "No enrolled endpoints."; return; }
+        clear(body);
+        if (endpointID) { body.appendChild(detail(rows[0])); return; }
+        var rank = { expired: 0, expiring: 1, renewal_due: 2, unknown: 3, valid: 4 };
+        rows.sort(function (a, b) { return rank[a.assessment] - rank[b.assessment]; });
+        var select = h("select", { "aria-label": "Endpoint and certificate expiry" }, rows.map(function (c) {
+          return h("option", { value: c.endpoint_id, selected: selected === c.endpoint_id, text: c.endpoint_id + " · " + (c.assessment || "unknown").replace(/_/g, " ") });
+        }));
+        body.appendChild(h("p", { cls: "why", text: rows.length + " endpoints · " +
+          rows.filter(function (c) { return rank[c.assessment] < rank.unknown; }).length + " due or expired · " +
+          rows.filter(function (c) { return c.assessment === "unknown"; }).length + " unknown expiry" }));
+        body.appendChild(select);
+        body.appendChild(detail(rows[select.selectedIndex]));
+        select.onchange = function () { selected = select.value; body.replaceChild(detail(rows[select.selectedIndex]), body.lastChild); };
+      }).catch(function (err) {
+        body.textContent = "Could not read certificate evidence. " + err.message;
+      }).finally(function () { refresh.disabled = false; });
+    }
+    openSheet("Agent certificates", body, [refresh]);
+    load();
+  }
+
   function identityWhyCard(asset) {
     var sc = asset.scan;
     var method = (sc && sc.identity_method) || (asset.endpoint ? "agent" : "");
@@ -10359,7 +10463,10 @@
       asset.risk ? fact("Risk", String(asset.risk).toLowerCase()) : [],
       ep ? fact("OS", ep.os) : [],
       ep ? fact("Agent", shortVersion(ep.driver_version) + (asset.stale ? " \u2014 outdated" : "") + (engineOf(ep.driver_version) ? " \u00b7 " + engineOf(ep.driver_version) : "")) : [],
-      fact("Identity", asset.identity),
+      fact("Identity", asset.identity + " · " + asset.identityStatus),
+      asset.agentIP && asset.agentIP !== asset.ip ? fact("Agent address", asset.agentIP) : [],
+      ep ? fact("Last authentication", h("span", {}, proofLabel(asset.agentProof), asset.proofAt ? " · " : "", asset.proofAt ? stamp(asset.proofAt) : null,
+        IS_ADMIN ? h("button", { cls: "btn mini", type: "button", text: "Check certificate", on: { click: function () { openCertificates(ep.id); } } }) : null)) : [],
       fact("Client", asset.tenantName),
       fact("Location", asset.locationName),
       fact("Subnet", asset.subnet),
@@ -10380,8 +10487,9 @@
       });
       portsBody.appendChild(pl);
     } else {
-      portsBody.appendChild(h("div", { cls: "empty", text: sc ? "No open ports observed." : "Not scanned." }));
+      portsBody.appendChild(h("div", { cls: "empty", text: asset.portsAt ? "No open ports observed." : "No port observations." }));
     }
+    if (asset.portsAt) portsBody.appendChild(h("p", { cls: "why" }, "Last scan" + (asset.portsIP ? " of " + asset.portsIP : "") + " · ", stamp(asset.portsAt)));
     var weak = sc ? arrayOf(sc.weakpoints) : [];
     if (weak.length) {
       var wl = h("div", { cls: "why" });

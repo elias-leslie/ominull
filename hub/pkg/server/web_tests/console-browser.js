@@ -62,7 +62,7 @@
   const saved={f:a.state.filters,q:a.state.query,s:a.state.section};
   a.state.filters={}; a.state.query=''; a.state.section='assets'; a.render();
   const chip=label=>[...document.querySelectorAll('.fbar .fchip')].find(b=>b.firstChild.textContent===label);
-  assert(chip('All') && chip('With agent') && chip('No agent') && chip('Offline') && chip('Hub isolation or mesh') && chip('Agent outdated') && chip('Risky ports') && chip('No client cert'),'Filter chip missing');
+  assert(chip('All') && chip('With agent') && chip('No agent') && chip('Offline') && chip('Hub isolation or mesh') && chip('Agent outdated') && chip('Risky ports') && chip('Credential only'),'Filter chip missing');
   assert(chip('All').getAttribute('aria-pressed')==='true','All is not the resting chip');
   chip('With agent').click(); await wait();
   assert(a.state.filters.agented && chip('With agent').getAttribute('aria-pressed')==='true','With agent did not turn on');
@@ -363,6 +363,28 @@
   assert(tf.range==='7d' && tf.q==='nginx' && tf.dst_ip==='203.0.113.9' && !tf.mark,'An address did not set the filters, or a bad value got through: '+JSON.stringify(tf));
   box.value=''; a.state.trafficFilter=saved; a.state.section='assets'; a.render();
  });
+ await check('certificate checks separate stale proof, expiry and requested renewal', async () => {
+  const original=window.fetch, posts=[];
+  const button=text=>[...document.querySelectorAll('button')].find(b=>b.textContent.trim()===text);
+  const sheet=()=>document.querySelector('.sheet');
+  a.state.section='assets'; a.render();
+  a.state.demo=false;
+  const rows=[{endpoint_id:'current',assessment:'valid',fresh:true,proof:'verified',renewal:'none'},
+    {endpoint_id:'old',assessment:'expired',fresh:false,proof:'credential_only',renewal:'none',renewal_capable:true}];
+  window.fetch=async (path,opts)=>{
+   if(!path.includes('/cert-renewal'))return new Response('{}');
+   if(opts.method==='POST'){posts.push(JSON.parse(opts.body));return new Response('{"status":"requested"}',{status:202,headers:{'Content-Type':'application/json'}});}
+   return new Response(JSON.stringify({certificates:rows}),{headers:{'Content-Type':'application/json'}});
+  };
+  try {
+   button('Certificates').click();await wait();
+   assert(sheet().textContent.includes('1 due or expired') && sheet().textContent.includes('no current proof'),'Stale proof hidden');
+   button('Request renewal').click();await wait();
+   assert(posts.length===1 && posts[0].endpoint_id==='old' && sheet().textContent.includes('Awaiting the next agent report.'),'Renewal targeted the wrong host or implied installation');
+   rows[1].renewal='offered';button('Refresh').click();await wait();
+   assert(sheet().textContent.includes('offered') && !button('Request renewal'),'Offered certificate presented as delivered or retried');
+  } finally {a.closeAllSheets();window.fetch=original;a.state.demo=true;}
+ });
  await check('a running sweep shows on its button, and the installer reaches the enrollment keys', async () => {
   const saved=a.state.scanStatus;
   a.state.section='assets'; a.state.scanStatus={status:'running',progress:40}; a.render();
@@ -371,6 +393,11 @@
   a.state.scanStatus=saved; a.render();
   button('install agent').click();
   await wait();
+  const sheet=document.querySelector('.sheet');
+  const platform=sheet.querySelector('[aria-label="Platform"]');
+  assert(sheet.textContent.includes('enrol push --platform linux') && sheet.textContent.includes('--sudo user@HOST'),'Missing Linux push');
+  platform.value='windows';platform.dispatchEvent(new Event('change'));
+  assert(sheet.textContent.includes('enrol push --platform windows') && !sheet.querySelector('code').textContent.includes('--sudo'),'Incorrect Windows push');
   button('enrollment keys').click();
   for(let i=0;i<100 && !document.querySelector('.sheet table, [role=dialog] table');i++) await wait();
   assert(/enr-demo-gpo-01/.test(document.body.textContent) && button('revoke'),'The enrollment keys sheet does not list a key to revoke');

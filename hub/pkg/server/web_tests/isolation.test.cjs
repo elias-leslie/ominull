@@ -110,6 +110,10 @@ test('partial results name skipped or recorded hosts without claiming success fo
   context.sendBulkIsolate([asset], true);
   await settle();
   assert.match(JSON.stringify(sheets[1]), /Hub recorded isolation for a/);
+  context.reply = ()=>Promise.reject({status:500, message:'interrupted', body:{released:['a']}});
+  context.sendBulkIsolate([asset], false);
+  await settle();
+  assert.match(JSON.stringify(sheets[2]), /Hub recorded release for a/);
   assert.deepEqual(notices, []);
 });
 

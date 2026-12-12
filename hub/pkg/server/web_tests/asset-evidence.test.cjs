@@ -8,6 +8,9 @@ vm.runInNewContext(body,scope);
 test('legacy discovery vendor claim is not proof of an active probe',()=>{
  const asset={claims:[{field:'vendor',source:'scan',value:'RF Code',confidence:.9}],ports:[]};
  assert.equal(scope.evidenceOf(asset).scan,false);
+ asset.ports_observed_at="2026-01-01T00:00:00Z";
+ assert.equal(scope.evidenceOf(asset).scan,'full');
+ delete asset.ports_observed_at;
  asset.ports=[{port:443}];
  assert.equal(scope.evidenceOf(asset).scan,'full');
 });
