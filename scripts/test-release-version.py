@@ -1,4 +1,4 @@
-"""Check package labels and compiled versions in a disposable source tree."""
+"""Check native release inputs and package labels in disposable source trees."""
 
 import os
 from pathlib import Path
@@ -64,6 +64,36 @@ class ReleaseVersion(unittest.TestCase):
                 self.assertIn(name, result.stdout)
                 result = self.run_script("scripts/version.sh", "bump", self.version)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class HubInputBootstrap(unittest.TestCase):
+    def test_missing_vendor_keeps_cargo_config_on_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            crate = root / "agent/hubinput"
+            config = crate / ".cargo/config.toml"
+            backup = crate / ".cargo/config.toml.off"
+            config.parent.mkdir(parents=True)
+            config.write_text("offline config")
+            backup.write_text("existing backup")
+            script = root / "scripts/build-hub-input.sh"
+            script.parent.mkdir()
+            shutil.copy(ROOT / "scripts/build-hub-input.sh", script)
+
+            cargo = script.parent / "cargo"
+            cargo.write_text('#!/bin/sh\necho "$PWD" >&2\necho "cargo $*" >&2\nexit 23\n')
+            cargo.chmod(0o755)
+            env = {"PATH": f"{script.parent}:{os.environ['PATH']}"}
+            command = "cargo vendor --locked --manifest-path agent/hubinput/Cargo.toml agent/hubinput/vendor"
+            local = subprocess.run(["bash", script], cwd=crate, env=env, capture_output=True, text=True)
+            self.assertEqual(local.returncode, 1)
+            self.assertIn(command, local.stderr)
+
+            ci = subprocess.run(["bash", script], cwd=crate, env={**env, "CI": "true"}, capture_output=True, text=True)
+            self.assertEqual(ci.returncode, 23, ci.stderr)
+            self.assertEqual(ci.stderr.splitlines(), [str(root), command + " --quiet"])
+            self.assertEqual(config.read_text(), "offline config")
+            self.assertEqual(backup.read_text(), "existing backup")
 
 
 if __name__ == "__main__":

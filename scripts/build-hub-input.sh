@@ -11,13 +11,14 @@ OUT="${ROOT_DIR}/build/hubinput"
 
 # A fresh CI checkout has no vendor directory: fetch what Cargo.lock pins there.
 if [ ! -d "${CRATE}/vendor" ]; then
+    vendor=(cargo vendor --locked --manifest-path agent/hubinput/Cargo.toml agent/hubinput/vendor)
     if [ "${CI:-}" != "true" ]; then
-        echo "[-] agent/hubinput/vendor is missing; run: mv agent/hubinput/.cargo/config.toml{,.off}; (cd agent/hubinput && cargo vendor --locked vendor); mv agent/hubinput/.cargo/config.toml{.off,}" >&2
+        echo "[-] Missing agent/hubinput/vendor. Run this from the repository root:" >&2
+        echo "    ${vendor[*]}" >&2
         exit 1
     fi
-    mv "${CRATE}/.cargo/config.toml" "${CRATE}/.cargo/config.toml.off"
-    (cd "${CRATE}" && cargo vendor --locked --quiet vendor >/dev/null)
-    mv "${CRATE}/.cargo/config.toml.off" "${CRATE}/.cargo/config.toml"
+    # Run outside the crate so its offline source configuration stays in place.
+    (cd "${ROOT_DIR}" && "${vendor[@]}" --quiet >/dev/null)
     if command -v rustup >/dev/null; then
         rustup target add x86_64-pc-windows-gnu
     fi
