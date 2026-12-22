@@ -1,20 +1,17 @@
 # Ominull Remote Screen Control
 
-Status: design for v1 (Windows first, Linux designed, built after). This note is
-the contract the three build tracks (Windows agent helper, hub relay/authorization +
-ominullctl, native Rust viewer) work against in parallel. Keep it short and current; code is the
-source of truth once it lands.
+The Windows implementation includes a [capture helper](../screen/helper),
+[hub relay](../hub/pkg/screen) and [native viewer](../screen/viewer).
+This document combines implementation notes and design goals. Section 10
+describes a proposed Linux backend.
 
 ## 1. What this is
 
-See and control the screen of an enrolled endpoint in a **native desktop viewer**
-(owner decision: no in-browser viewer; the website only has a launch button),
-or drive it from `ominullctl` for agents acting on the owner's request, the same
-way the terminal already works: the hub signs the
-grant on the first request (nobody is asked, no phone tap), a session opens over
-the existing hub relay, it is audited, and it ends at the hub's session limits. No new listening port on the endpoint (the agent
-dials out), no third-party remote tool, no second control channel. A new action
-kind `screen_session` reuses the terminal machinery; it does not fork it.
+Operators can view or control an enrolled Windows endpoint using a native
+desktop viewer or `ominullctl`. The console launches the viewer. The endpoint
+connects out to the existing hub relay, which enforces session limits and
+records an audit trail. A per-machine setting can require consent at the
+keyboard before the session begins (§7).
 
 The endpoint shows an always-on, topmost banner while a session is live, so the
 person at the keyboard always knows. Input is accepted only while an authorized
@@ -26,10 +23,10 @@ session is live.
 |---|---|---|
 | Action kind | `terminal_session` | add `screen_session` beside it in `response/dto.go`, `response/trust.go` (CapScreen), authority routing |
 | Capability | `terminal` in profile caps / agent caps JSON | add `screen` cap; agent reports `"screen":{...}` in response capabilities |
-| Grant + authorization | `resolveTerminal` / `authorized` / signed EndpointGrant V2 | `resolveScreen`, same grant path, digest over `{"mode":"control|view"}` |
+| Grant + authorization | `resolveTerminal` / `authorized` / signed grant | `resolveScreen` prepares the session mode and applicable consent flags for signing |
 | Relay | `hub/pkg/terminal` PairedRelay, operator WS + agent WS | `hub/pkg/screen` wraps/generalizes the same pairing; see §5 |
 | Session store/limits | `terminal.Manager`, `terminal.Limits` (1.8.77) | screen sessions share the same Limits and per-endpoint/tenant caps |
-| Offer to agent | durable response job, heartbeat delivery | same; payload `{"session_id","mode","connect_token"}` |
+| Offer to agent | durable response job, heartbeat delivery | session ID, mode, connection token and applicable consent fields |
 | Agent worker | `Terminal_RunWindowsWorker` (ConPTY) | `Screen_RunWindowsWorker` (capture/input helper), same WS dial-out |
 | Viewer | `web-src/terminal.ts` (browser) | **native Rust app** `screen/viewer` (`ominull-screen`), sharing `screen/wire` with the helper; console has only an asset-card "Remote screen" button that launches it via `ominull-screen://` (§9) |
 | CLI | `ominullctl shell open` (held session, .ended marker) | `ominullctl screen open` (viewer) + held agent session with `shot/click/type/key/...` (§8) |
@@ -55,13 +52,11 @@ screen-specific (§4).
      the screen...`), so the audit always shows who controls it.
    - if "ask the person first" is on for the machine: append
      `the person at the keyboard is asked to allow it first`.
-3. The hub signs an EndpointGrant V2, kind `screen_session`,
-   action digest over the canonical payload `{"mode":"control"}` (exactly what
-   the agent re-digests; the session length is the hub's to enforce and is
-   audited only, mirroring terminal). The agent still verifies the grant itself.
-4. Hub creates the session in the shared manager (own token for the agent, own
-   operator token minted apart), writes a durable response job with payload
-   `{"session_id","mode","connect_token"}`. There is **no cookie**. The operator
+3. The hub signs a `screen_session` grant. The
+   [session payload](../hub/pkg/response/dto.go) includes the mode and any
+   enabled `unattended` or `ask_first` flags. The agent verifies the grant.
+4. The hub creates the session, issues separate agent and operator tokens,
+   and writes the offer to a durable response job. The operator
    credential is a one-use token: returned in the body to an api-key caller
    (ominullctl), or, for the console button, exchanged for a **launch code**
    (§9.2) the native viewer redeems once.
@@ -73,7 +68,7 @@ screen-specific (§4).
    (one-use; `POST /api/v1/screen/sessions/attach` rotates it for the next
    attach). Requests carrying an `Origin` header are rejected, so no web page
    can drive a session. Relay pairs them. Session goes active.
-   **Attachments:** one *control* attachment plus any number of *watch*
+   **Attachments:** one *control* attachment plus [up to three](../hub/pkg/screen/screen.go) *watch*
    (view-only) attachments on the same session (`POST
    /api/v1/screen/sessions/watch` -> token or launch code), so the owner can
    watch an agent-controlled session live. The hub drops input from watchers,
@@ -153,9 +148,10 @@ Only accepted while `mode=control`. In `view` mode the hub drops input frames
     convention: 120 per notch, positive `dy` scrolls up, positive `dx` scrolls
     right; the helper drops anything outside ±1200.
   - key: `{"type":"input","ev":"key","code":<scancode>,"down":true,"ext":false}`
-    Scancodes (not VKs) so layout is the endpoint's; the viewer maps
-    `KeyboardEvent.code` -> scancode (noVNC `xtscancodes.js`, MPL-2.0, vendored
-    unmodified, §9). Modifiers are separate key events (down/up), never a chord.
+    The [viewer key map](../screen/viewer/src/keymap.rs) converts physical
+    `winit` keys and `ctl key` names to PC set-1 scancodes and the E0 extended
+    flag. The endpoint applies its own keyboard layout. Modifiers are sent
+    as separate key events.
   - text (for phone/IME keyboards that give no usable `code`):
     `{"type":"input","ev":"text","ch":"<unicode>"}` -> injected with
     `KEYEVENTF_UNICODE`.
@@ -186,7 +182,7 @@ detach, pause, session end) so no key is left stuck down on the endpoint.
   still fills, drop stale tiles (coalesce by monitor+tile position, keep newest)
   rather than closing — a lost tile is corrected by the next keyframe. This is
   the key behavioral difference from terminal, where every byte matters.
-- Backpressure/detach: there is **no recording by default** (§7), so when
+- Backpressure/detach: there is **no session video recording** (§7), so when
   detached the agent *pauses capture* rather than have the hub buffer; the hub
   signals detach with a `{"type":"pause"}` / `{"type":"resume"}` JSON text
   control frame on the agent socket. On pause the helper also releases all keys
@@ -237,44 +233,24 @@ interactive desktop from there. So the terminal-style in-process worker is wrong
 for screen; instead the agent **launches a helper process in the active console
 session** and relays bytes for it over a pipe (§6.5).
 
-**The helper is a separate Rust binary, not C** (coordinator decision,
-2026-10-17). It runs as SYSTEM, including on the secure desktop, and it parses
-input/control messages that arrive from the network, so memory safety matters
-most exactly there. It is a separate process regardless, so there is no FFI with
-the agent. The C agent stays minimal: it launches the helper in the console
-session with the duplicated SYSTEM token + session id and shuttles bytes between
-the hub WebSocket and the helper's pipe/stdio, doing **no message parsing beyond
-length-prefix framing** (§6.5).
+The [Windows agent](../agent/include/screen_windows.h) starts a separate
+Rust helper under SYSTEM in the active console session. The agent holds the
+hub WebSocket and forwards framed messages over pipes. The helper handles
+display capture, input and the local consent prompt.
 
 ### 6.0 Rust crate layout, toolchain, supply chain
 
-- Crates under `screen/`: `screen/wire` (lib `screen-wire`: message types,
-  binary headers, pipe framing, validation; platform-neutral), `screen/helper`
-  (`ominull-screen-helper.exe`), `screen/viewer` (`ominull-screen`, §9). Helper
-  and viewer each have their own Cargo.lock + vendor dir and depend on wire by
-  path. Nothing downloads at build time.
-- Use Microsoft's `windows` crate **0.62.x** (or `windows-sys` **0.61.x**) for
-  DXGI Desktop Duplication, WIC JPEG, `SendInput`, and desktop switching
-  (`OpenInputDesktop`/`SetThreadDesktop`) — all MIT/Apache. JPEG via WIC, or
-  `jpeg-encoder` **0.7.1** if WIC is awkward. **Avoid** `turbojpeg` (C build),
-  `scrap` (dead), `rdev`, and WGC-based capture crates (`windows-capture`,
-  `xcap`) — WGC has no secure-desktop access and shows a yellow border. For the
-  later Linux backend: `x11rb` 0.14.x, `ashpd` 0.13.x, `pipewire` 0.10.x (all
-  permissive). Every crate added must be listed in `NOTICE` with its license.
-- Target **x86_64-pc-windows-gnu** with the mingw toolchain already on this host
-  (`rustup target add x86_64-pc-windows-gnu` if missing; cargo/rustc are
-  installed). This matches how the Windows agent cross-compiles.
-- Supply chain: minimal crates, **exact versions pinned in Cargo.lock**,
-  **vendored** (`cargo vendor`), `cargo-audit` clean, **no `build.rs` network
-  access or downloads**.
-- The helper binary is **signed and digest-pinned in the agent release** exactly
-  like the agent binary (add it to the release artifact set and the version /
-  digest sites; signing goes through `ominull-release-signer`, which signs without asking anyone).
-- **Lay the capture + input backend behind a trait** (e.g. `ScreenBackend`:
-  `monitors()`, `capture_tiles(dirty) -> Vec<Tile>`, `inject(input)`,
-  `follow_input_desktop()`) with a Windows DXGI/GDI implementation now, so the
-  Linux X11 backend (`x11rb` XShm/XTest, §10) drops in later without touching the
-  protocol, framing, or session loop.
+- [`screen/wire`](../screen/wire) defines the shared message formats and
+  validation. The helper uses [`screen/Cargo.lock`](../screen/Cargo.lock).
+  The viewer has its [own lockfile](../screen/viewer/Cargo.lock).
+- [`screen/vendor.sh`](../screen/vendor.sh) prepares the locked dependencies.
+  The [package build](../scripts/build-packages.sh) compiles the helper offline
+  for `x86_64-pc-windows-gnu`, applies optional native signing, then embeds the
+  helper's SHA-256 digest in the agent. The MSI contains both binaries.
+- The [Windows backend](../screen/helper/src/win) implements the
+  [`ScreenBackend` trait](../screen/helper/src/backend.rs) using the
+  `windows` crate for DXGI, GDI, desktop switching and input. The session
+  loop and wire format are independent of the capture backend.
 
 ### 6.1 Launching into the console session
 
@@ -327,9 +303,8 @@ length-prefix framing** (§6.5).
   unavailable — NOT for the secure desktop (DXGI handles that). Lower fps,
   whole-frame; diff tiles against the last frame (per-tile hash/CRC, MeshAgent
   `tile.cpp` model) to find dirty ones.
-- Encode tiles to JPEG with **WIC** (`CLSID_WICImagingFactory`, JPEG encoder,
-  quality from the quality frame). If WIC is awkward from Rust, `jpeg-encoder`
-  0.7.1 (permissive). v2 later: Media Foundation / openh264 full-frame.
+- The [capture code](../screen/helper/src/win/capture.rs) encodes each tile
+  with the Rust `jpeg-encoder` crate using the negotiated JPEG quality.
 
 ### 6.3 Input
 
@@ -358,40 +333,30 @@ not change a machine policy for a session). If SendSAS is refused, emit
 ("Ctrl+Alt+Del is turned off by policy on this machine"). Home lock screens
 rarely need it, so this is an edge case, not a blocker.
 
-### 6.5 Helper <-> hub (decided: agent relays bytes over a pipe)
+### 6.5 Helper and hub relay
 
-The **agent keeps the single hub WebSocket dial-out** (as the ConPTY worker does
-via WinHTTP WebSocket) and **relays bytes to/from the helper over an anonymous
-pipe / the helper's stdio**. The agent does no message parsing beyond framing:
+The agent maintains the outbound WebSocket and connects the helper's standard
+input and output to pipes. [Pipe framing](../screen/wire/src/framing.rs)
+consists of a one-byte kind, a little-endian 32-bit length and that many bytes
+of payload. Each text (0) or binary (1) frame carries one WebSocket message.
+Each [tile message](../screen/wire/src/proto.rs) contains both the 16-byte
+header and JPEG bytes in a single binary frame, as described in §4.1.
+Service requests (2) stay between the helper and the agent.
 
-- WS -> helper: each WebSocket message the agent receives (text control frame or
-  binary input — operator side is small) is written to the helper's input pipe
-  as a **length-prefixed frame**: `u8 kind (0=text,1=binary)` + `u32le len` +
-  `len` bytes. The helper parses the JSON/bytes.
-- helper -> WS: the helper writes the same length-prefixed framing on its output
-  pipe; the agent reads a frame and sends it as the matching WebSocket message
-  type (text for JSON control, binary for a JPEG tile). This keeps the "one
-  binary message per tile, header then bytes" contract (§4.1) — the header is a
-  text frame, the tile is a binary frame, back to back.
-
-The helper gets its `session_id`, `mode`, and the geometry it needs on the
-command line / an initial control frame; the connect token never reaches the
-helper (the agent holds the WS). **The helper exits when the session ends or the
-agent dies**: launch it inside a Windows Job Object with
-`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (as the ConPTY worker does), so a dead agent
-tears the helper down, and close its pipes on session end. Only one helper per
-endpoint at a time.
+The [helper arguments](../screen/helper/src/main.rs) include the session mode,
+consent options and an optional operator display name. The agent keeps the
+session ID and connection token. The agent places the helper in a Windows Job
+Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` so closing the last job handle
+terminates the helper. The hub allows one live screen session per endpoint.
 
 ### 6.6 Capabilities & versions
 
-- Windows agent reports `"screen":{"input":true}` in its response capabilities
-  JSON (alongside `terminal`). Hub `parseResponseCapabilities` learns a new
-  `Screen` bool / struct; it gates the console's "Remote screen" button and
-  `resolveScreen` refuses an endpoint that does not report it (same shape as the
-  terminal "endpoint reports no terminal capability" refusal, and the same
-  no-response-key refusal).
-- Build baseline stays Win10 1809+ (DXGI Desktop Duplication, WIC, SendSAS all
-  present). Bump the agent/hub version per `scripts/version.sh` sites.
+- The [Windows agent](../agent/include/response_capabilities.h) advertises
+  `"screen":{"input":true}` when screen support is available. The
+  [hub](../hub/pkg/server/screen_handlers.go) checks this capability when
+  opening a session.
+- The Windows target is Windows 10 version 1809 or later. The helper's Rust
+  JPEG encoder is part of the executable.
 
 ### 6.7 Keep-awake and process hardening
 
@@ -407,27 +372,21 @@ endpoint at a time.
 
 ## 7. Safety
 
-- **One grant per session.** No standing grant. Each open is its own
-  authorization with its own signed grant, consumed once (replay cache). Nobody
-  is asked; the safety is the signed grant the agent verifies, the capability
-  manifest and lock level, the banner, and the audit.
+- **One grant per session.** Each open has its own signed grant, consumed
+  once. The endpoint applies the session's consent requirement before capture.
 - **Always-on banner on the endpoint.** While a session is live the helper shows
   a topmost, click-through-disabled, not-hideable-by-viewer banner:
   `This screen is being viewed remotely (OmniNull)`. It is a separate top-most
   layered window the helper owns, re-asserted on desktop switch, torn down only
   when the session ends. The viewer cannot suppress it.
-- **"Ask the person first" per-machine setting** (uses the existing settings
-  model, per-machine + fleet default like the terminal limits / maintenance
-  settings). Default **off** for home/workgroup machines, **on** recommended for
-  domain / Entra-joined / work machines. When on, the helper shows a local
-  consent prompt on the endpoint and the session does not go active until the
-  person allows it (timeout -> declined). Detect join type to pick the default
-  (NetGetJoinInformation); the owner can override per machine.
-- **"Ask the person first" with nobody signed in or at the lock screen:** there
-  is no one to ask, so the session is **declined** with a plain reason
-  ("nobody is signed in on <machine> to allow this") — UNLESS the request explicitly asked for it (`unattended`: a distinct
-  audit text and grant payload). This stops a silent unattended takeover being
-  the default behavior of the consent setting.
+- **Ask the person first.** The [hub setting](../hub/pkg/server/screen_settings.go)
+  defaults to off. A per-endpoint override takes precedence over the fleet
+  default. The operator can enable this for shared or managed machines.
+- With this setting enabled, the [helper](../screen/helper/src/session.rs)
+  asks the signed-in user on an unlocked desktop. Declining or leaving the
+  prompt unanswered for 60 seconds ends the request. When nobody is signed in
+  or the desktop is locked, the helper declines unless the signed session
+  explicitly permits unattended access.
 - **No browser on the operator socket.** Operator auth is a one-use header
   token, never a cookie, and the hub rejects any operator WS upgrade carrying an
   `Origin` header (CSWSH; MeshCentral CVE-2024-26135). No screen route is
@@ -439,11 +398,8 @@ endpoint at a time.
   mouse moves not logged individually).
 - **View-only mode.** `mode=view` grant; hub drops operator input; agent ignores
   input even if one slipped through (grant says view).
-- **No pixel recording by default.** Unlike terminal (which records frames to
-  evidence), screen sessions do **not** record video by default. A per-machine
-  setting `record_screen` (default off) can enable capped recording later; v1
-  ships the setting off and may defer the recording writer. Audit always records
-  who/when/how long/mode regardless.
+- **Session audit.** The hub records session activity, including the operator,
+  mode and timing. The screen relay does not record video.
 - **Input only while live.** The helper injects input only while an authorized
   session is active and paired; on detach/pause it stops both capture and input.
 - No new listening port: the agent/helper always dials out to the hub.
@@ -639,6 +595,5 @@ This is the Linux equivalent of DXGI-as-SYSTEM.
   It must validate every operator frame's bounds (monitor index, coord range,
   scancode range) before calling SendInput; a malformed frame is dropped, never
   clamped into something else.
-- No recording by default means a session leaves an audit trail (who/when/mode)
-  but not a video the owner must then protect. That is deliberate for a home
-  machine.
+- Screen session audit records retain the operator, timing and mode. They do
+  not contain a session video.

@@ -60,10 +60,12 @@ ln -s "$PWD/.dev-tools" DIR/.dev-tools   # st browser writes its results to the 
 3. `scripts/sign-release.sh` signs every package and sidecar with the release key
    and bundles the signed endpoint packages into the hub package. Platform-native
    signatures (below) go on first, so the release key covers the final bytes.
-4. The fresh-install check (`TestPublishedPackagesVerifyForFreshInstall`) runs both
-   bootstrap scripts' verification on `dist/`; `scripts/test-package-lifecycle.sh`
-   runs install, upgrade, downgrade refusal, remove, reinstall and purge in an
-   isolated root.
+4. The [fresh-install check](../hub/pkg/bootstrap/fresh_install_test.go) verifies
+   packages in `dist/` using the Linux bootstrap logic. The Windows check runs
+   when PowerShell 7 is available as `pwsh` or through `OMINULL_PWSH`.
+   `scripts/test-package-lifecycle.sh` exercises Debian install, upgrade,
+   downgrade refusal, removal, reinstall and purge in an isolated root. It
+   inspects MSI contents and installer tables on Linux.
 5. `scripts/deploy-hub.sh`, then `scripts/publish-agents.sh`.
 6. `scripts/update-linux-agents.sh` installs on the Linux machines.
 7. The hub rolls the Windows agents, canaries first when named.
@@ -96,10 +98,16 @@ Every package has a detached ECDSA P-256 signature and a SHA-256 sidecar, made w
 the one release key. Its public half is compiled into each agent
 (`agent/include/release_key.h`); the private key stays in the operator's key store.
 
-`ominull-release-signer` (`hub/cmd/ominull-release-signer`; install with
-`scripts/install-release-signer.sh`) signs without asking anyone. Its root half runs
-through `sudo -n`, opens the key from `OMINULL_SIGNING_STORE`, and signs only what
-`begin` froze: each package once, then its release statement once.
+For a standalone build, the default `file` backend reads `OMINULL_SIGNING_KEY`
+as the **path** to an approved ECDSA P-256 PEM key outside the repository.
+An encrypted PEM can use an interactive prompt or a protected passphrase file
+referenced by `OMINULL_SIGNING_PASSFILE`. Keep both files out of the checkout,
+build logs and artifacts.
+
+The maintainer rollout uses `OMINULL_SIGNING_BACKEND=command` and sets
+`OMINULL_SIGNING_COMMAND` to the signer executable. The bundled
+[`ominull-release-signer`](../hub/cmd/ominull-release-signer) uses a privileged
+helper to sign the package set frozen at the beginning of a release.
 
 Bootstrap (`/bootstrap.sh`, `/bootstrap.ps1`, the enrolment pages) installs only a
 package the embedded release key signed.
@@ -120,9 +128,11 @@ Powered-off machines are listed for a rerun and are never started for this.
 Endpoints not named `linux-<machine>` are mapped in `linux_agent_machines` in the
 production config.
 
-The package owns `/opt/ominull/bin/ominulld`, `/etc/ominull/agent.conf` and
-`ominull-agent.service`. Its scripts create and enable the unit, preserve enrolled
-identity on upgrade, refuse a downgrade and remove identity only on purge.
+The package installs `/opt/ominull/bin/ominulld` and `ominull-agent.service`.
+Upgrades preserve the enrollment files in `/etc/ominull`. Ordinary removal
+keeps them too. A [purge](../packaging/linux/agent/postrm) removes the agent
+configuration, enrollment credentials and update files. Local trust state
+survives a purge, as described below.
 
 ## Windows updates
 
@@ -132,7 +142,7 @@ verifies the package and its release statement against the pinned key, stages in
 administrator-only folder and runs `msiexec.exe /i <package> /qn /norestart`.
 
 The MSI owns `C:\Program Files\Ominull\ominulld.exe`, the user-mode WFP recovery
-tool, the `ominulld` service registration and the uninstall metadata. A major upgrade
+tool, screen helper, `ominulld` service registration and uninstall metadata. A major upgrade
 preserves the identity files in `C:\ProgramData\Ominull`. A full removal runs the
 recovery tool first. The service has SCM recovery actions set on every start. MSI
 owns file replacement and rollback; a failed transaction leaves the prior install
@@ -143,6 +153,16 @@ package provenance: package identity, registered version, install type and prove
 status must agree, not the binary version alone. A failed digest, signature,
 installer, restart or heartbeat does not clear the job. Update failure must not release
 or widen containment.
+
+## Trust state after uninstall
+
+Both a Linux purge and a full [Windows uninstall](../agent/windows/wfp_user.c)
+leave the [local trust state](../agent/include/agent_trust.h) in place. This
+includes the response authority pin (`trust.pin`), highest accepted epoch
+(`trust.epoch`) and any local capability ceiling (`capability.ceiling`).
+Reinstalling can therefore preserve an earlier authority or a stricter local
+limit. A move to a different authority requires an explicit trust migration.
+The agent's `--repin-trust` operation retains the highest accepted epoch.
 
 ## Build requirements
 

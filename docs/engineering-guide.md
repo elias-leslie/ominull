@@ -49,8 +49,9 @@
 - **Native telemetry plus passive gateway visibility.** The Linux agent runs an
   embedded eBPF CO-RE UDP collector
   ([`agent/linux/bpf/udp.bpf.c`](../agent/linux/bpf/udp.bpf.c)) through libbpf
-  alongside TCP socket counters; the Windows agent reads kernel network ETW
-  events for UDP and TCP counters. An optional
+  alongside TCP socket counters. The [Windows agent](../agent/src/service.c)
+  reads UDP events through ETW. For TCP it uses the IP Helper API to list
+  sockets and read per-connection extended statistics. An optional
   [router collector](../scripts/router/README.md) forwards dnsmasq leases,
   conntrack flows, and DNS observations from an OpenWrt-style gateway so
   agentless devices still appear in inventory, topology, and DNS tripwire
@@ -80,7 +81,7 @@ supported release; Git history records what was cut and why.
 | [`packages/`](../packages/) | Script catalog for supervised Linux and Windows maintenance and compliance packages |
 | [`packaging/`](../packaging/) | Debian `.deb` and Windows `.msi` package definitions and maintainer scripts |
 | [`scripts/`](../scripts/) | Build, signing, package lifecycle verification, hub deployment, Linux agent rollout, and optional OpenWrt router collector ([`scripts/router/README.md`](../scripts/router/README.md)) |
-| [`docs/`]() | Operations/project guide, trust fabric, threat model, agent egress design, production readiness evidence, release runbook, and architectural audit |
+| [`docs/`](./) | Operations/project guide, trust fabric, threat model, agent egress design, production readiness evidence, release runbook, and architectural audit |
 
 ## AI-agent session attribution and Linux lab demonstration
 

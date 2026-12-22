@@ -20,10 +20,10 @@ OMINULL_TEST_BROWSER=chromium bash scripts/check-topology.sh
 
 The same checks run with Firefox and WebKit in CI. See [package preparation](docs/RELEASE.md#first-build-from-source) for the separate release toolchain. Package verification and live rollout require their own evidence.
 
-The C feedback loops compile with warnings enabled and cover baseline parsing,
-Linux process attribution, socket collection, and release-signature parsing.
-Windows sources are cross-compiled for the retained native MSI with warnings
-treated as errors in CI.
+The [native CI jobs](.github/workflows/ci.yml) exercise Linux collection and
+cross-compile Windows fixtures with warnings enabled. A Windows runner executes
+the serialization, adapter and transaction fixtures. The package job checks
+Debian metadata and the MSI's version, agent, recovery tool and screen helper.
 
 ## Retained capability checks
 
@@ -36,10 +36,17 @@ durable and that errors fail closed.
 
 ## Package checks
 
-The lifecycle script runs in an isolated root. It verifies Debian ownership,
+After [building the packages](docs/RELEASE.md#first-build-from-source), run
+`scripts/test-package-lifecycle.sh`. It verifies Debian ownership,
 registration, upgrade, downgrade refusal, identity preservation, purge, and
-hub-data/PKI preservation. It extracts the MSI and checks its service metadata,
-uninstall action, recovery tool, and absence of a kernel payload.
+hub-data/PKI preservation in an isolated root. It extracts the MSI and checks
+service metadata, uninstall actions, the recovery tool and the screen helper.
+Windows installation and removal still need a disposable Windows machine.
+
+Run `scripts/measure-baseline.sh` after packaging to print byte counts and SHA-256
+digests for the three files in `dist/` matching `VERSION`. This read-only report
+does not build, sign or verify packages. For current performance measurements,
+use the [storage benchmarks](docs/engineering-guide.md#measured-performance-benchmarks).
 
 ## Runtime checks
 
@@ -55,10 +62,12 @@ Use `scripts/release.sh`. It installs the signed hub package first, then rolls a
 retained canary and the remaining retained endpoints. Never hand-copy an agent
 binary or bypass a failed signature, lifecycle, rollback, or convergence gate.
 
-## Phase 0 Baseline Measurements & Performance Characterization
+## Historical Phase 0 measurements
 
-Baseline performance captured on 2026-09-03 using `scripts/measure-baseline.sh`
-under a representative 100-endpoint telemetry workload:
+The following figures were recorded on September 3, 2026 with an earlier
+toolchain and benchmark script. The binary sizes and digests apply only to
+that build. Use [hub/go.mod](hub/go.mod) for the current Go version. The
+microbenchmarks below do not establish throughput for a live fleet.
 
 ### Environment & Toolchain
 - **OS:** Linux 6.8.0-138-generic x86_64 (Ubuntu 24.04.4 LTS)
@@ -85,9 +94,3 @@ under a representative 100-endpoint telemetry workload:
 | `BenchmarkHeartbeatIngestion` | 804 iterations | 1,490,184 ns/op | 1.49 ms | 199,777 B/op (2,458 allocs/op) |
 | `BenchmarkSQLiteEventBatchInsert` (50 events/batch) | 157 iterations | 7,692,578 ns/op | 7.69 ms | 68,642 B/op (1,462 allocs/op) |
 | `BenchmarkResponseGateFailClosed` (404 reject) | 4,165 iterations | 287,708 ns/op | 0.28 ms | 132,807 B/op (1,724 allocs/op) |
-
-### Automation Command
-To replicate baseline measurement capture:
-```bash
-./scripts/measure-baseline.sh
-```
