@@ -102,7 +102,10 @@ jobs:
           cd hub
           test -z "$(gofmt -l .)"
           go vet ./...
-          go test -v -race ./...
+          # The server package alone took 560s on a passing hosted run.
+          # Keep race detection and per-test timings. Let the Actions job
+          # bound the run instead of aborting the whole package at 600s.
+          go test -v -race -timeout=0 ./...
 
       - name: Verify isolated IPv6 neighbor discovery
         run: bash scripts/test-ipv6-discovery.sh
