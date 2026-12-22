@@ -1,18 +1,24 @@
 # Testing
 
-Ominull gates use equal workloads and real runtime paths. A compile-only result
-is not package, service, route, containment, or rollout evidence.
-
 ## Local gates
+
+Run these commands from the repository root on Linux. Use the Go version in [hub/go.mod](hub/go.mod), a C compiler for the race detector, libcurl development headers, Python 3 and Node.js with npm. The tests below use fixtures. They do not require an enrolled endpoint or a release key.
 
 ```bash
 scripts/version.sh check
+python3 scripts/test-release-version.py
 (cd hub && go test -race ./... && go vet ./...)
-node --check hub/pkg/server/web/app.js
-bash -n scripts/*.sh
-scripts/build-packages.sh
-OMINULL_RELEASE_VERSION="$(scripts/version.sh show)" scripts/test-package-lifecycle.sh
 ```
+
+The race suite can exceed Go’s default ten-minute package timeout on a shared runner. [CI](.github/workflows/ci.yml) uses `go test -v -race -timeout=0 ./...` inside its job deadline. Run the console checks separately with Playwright and the browser dependencies installed.
+
+```bash
+npm --prefix web-build ci --ignore-scripts
+web-build/node_modules/.bin/playwright install chromium
+OMINULL_TEST_BROWSER=chromium bash scripts/check-topology.sh
+```
+
+The same checks run with Firefox and WebKit in CI. See [package preparation](docs/RELEASE.md#first-build-from-source) for the separate release toolchain. Package verification and live rollout require their own evidence.
 
 The C feedback loops compile with warnings enabled and cover baseline parsing,
 Linux process attribution, socket collection, and release-signature parsing.

@@ -317,16 +317,7 @@ What is pushed (a body of `{"notices": [...], "rows": [...]}`, at most 50 of eac
 
 ## Build, test, and release
 
-```bash
-scripts/version.sh check
-scripts/build-packages.sh
-OMINULL_SIGNING_KEY=/path/from/ops-vault scripts/sign-release.sh
-scripts/test-package-lifecycle.sh
-(cd hub && go test -race ./... && go vet ./...)
-scripts/release.sh --version "$(scripts/version.sh show)" --canary <linux-id>,<windows-id>
-```
-
-`scripts/deploy-hub.sh` builds the committed hub, copies the binaries into the hub container over the Proxmox root SSH alias, keeps the previous binaries as `.prev`, restarts and checks the hub reports the new build; `--rollback` puts the previous ones back.
+Start with [local verification](../TESTING.md#local-gates) and the [first build from source](RELEASE.md#first-build-from-source). That path covers toolchains, the release key, locked dependencies, packaging and verification without a deployment. The [maintainer rollout](RELEASE.md#maintainer-rollout) assumes a configured production environment and changes live services.
 
 The release workflow checks the isolated package lifecycle, deploys the hub
 first, rolls retained Linux and Windows canaries, waits for native package

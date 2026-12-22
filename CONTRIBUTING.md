@@ -4,19 +4,9 @@ Keep changes scoped to the retained hub, Linux agent, Windows agent, native
 packages, and recovery tooling. Do not add unverified enforcement claims or a
 second control channel.
 
-Before a commit:
+Run the [local gates](TESTING.md#local-gates) for the affected components. Include a regression test for fixes. Format changed Go files with `gofmt`. For console work, update the source and regenerate the tracked bundle with `node web-build/build.cjs` after installing the locked web dependencies. Exercise the changed flow with a keyboard and a narrow viewport.
 
-```bash
-scripts/version.sh check
-gofmt -w $(find hub -name '*.go' -type f)
-(cd hub && go test -race ./... && go vet ./...)
-node --check hub/pkg/server/web/app.js
-bash -n scripts/*.sh
-```
-
-Build and exercise package ownership with `scripts/build-packages.sh` and
-`scripts/test-package-lifecycle.sh`. Use `scripts/release.sh` for a release;
-it builds, signs, installs the hub first, and checks endpoint convergence.
+Package and release changes need [separate checks](docs/RELEASE.md#first-build-from-source). The maintainer rollout changes live systems and is outside the contributor workflow.
 
 Never commit credentials, certificates, package signatures from another key,
 private deployment values, databases, or generated binaries. Use the operations

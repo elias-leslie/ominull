@@ -1,5 +1,30 @@
 # Release runbook
 
+[Project overview](../README.md) · [Installation](project-guide.md#install-the-hub) · [Verification record](PRODUCTION_READINESS.md)
+
+## First build from source
+
+For a tour without installing an agent, open the [synthetic console](https://elias-leslie.github.io/portfolio/console/?demo=true#/traffic). For code changes, start with the [local tests](../TESTING.md#local-gates). Neither path needs a signing key or a deployment.
+
+Use a clean Linux build checkout for packaging. The build replaces previous package outputs in `dist/`. Use the Go toolchain specified in [go.mod](../hub/go.mod), Cargo with the Linux and Windows GNU targets, Docker with readable kernel BTF, MinGW-w64, binutils, dpkg-dev, wixl and msitools. The lifecycle test also needs Bubblewrap and user namespaces. See the [packaging job](../.github/workflows/ci.yml) for the hosted environment.
+
+1. **Choose the trust root for your own fleet.** The repository ships public verification material only. For an independent deployment, arrange an ECDSA P-256 release signer. Before building, align the public PEM and Windows coordinates in [the agent header](../agent/include/release_key.h) with `ReleasePublicKeyPEM` in [the hub](../hub/pkg/response/trust.go). The [signing backend](../scripts/lib/signing-backend.sh) checks all three against the signer. Keep private material outside the checkout. Existing fleets need a planned key rotation.
+2. **Prepare a fresh checkout.** From the repository root, fetch the locked Rust dependencies before the offline compilation steps. The example assumes rustup manages the host toolchain.
+
+   ```bash
+   scripts/version.sh check
+   rustup target add x86_64-unknown-linux-gnu x86_64-pc-windows-gnu
+   cargo vendor --locked --manifest-path agent/hubinput/Cargo.toml agent/hubinput/vendor
+   screen/vendor.sh
+   scripts/build-packages.sh
+   ```
+
+3. **Sign, bundle and verify.** Configure the [signing backend](#signing) outside the checkout. Run `scripts/sign-release.sh` to sign and bundle the endpoint downloads into the hub package, then `scripts/test-package-lifecycle.sh`. Verify package signatures and exercise [fresh installation](#order) on a disposable host before using the [hub installation guide](project-guide.md#install-the-hub). A successful compile alone leaves the agent enrollment path incomplete.
+
+## Maintainer rollout
+
+The following commands target an existing, configured deployment. They change running services. An independent build ends at the verification step above.
+
 A hub change goes live with `scripts/deploy-hub.sh` alone. An agent release is
 `scripts/release.sh`:
 

@@ -2,6 +2,14 @@
 
 [Overview](../README.md) · [Installation](project-guide.md) · [Linux lab notes](AGENT_EGRESS.md)
 
+## What happens when a request fails?
+
+**A batch arrives, but the hub cannot finish its reply.** The store can commit telemetry before the hub has assembled the next control message. If the agent resends a batch with the same ID, counting it twice would inflate the traffic history. The hub [records the write separately from the reply](../hub/pkg/server/telemetry_ingestion.go). A failed write can be retried. The [recent batch ledger](../hub/pkg/server/telemetry_upload.go) is bounded and in memory, so this protection only applies while a valid ID remains in the running hub's ledger. [Regression tests](../hub/pkg/server/telemetry_upload_test.go)
+
+**A playbook loses its place.** Each machine advances independently. If the hub queues work but fails to save progress, replaying that step reuses its existing job. A temporary job lookup failure leaves the step pending confirmation. The hub also refuses to overwrite unreadable run history. [Playbook implementation](../hub/pkg/server/playbooks.go) · [Failure and restart tests](../hub/pkg/server/playbooks_test.go)
+
+**A package fits the form but exceeds the agent's limits.** The hub measures the encoded parameters and the complete job before queueing it. JSON escaping can put a request over the limit even when the text appears to fit. [Shared validation](../hub/pkg/scripts/schema.go) · [Boundary tests](../hub/pkg/scripts/schema_test.go)
+
 ## Security architecture
 
 - **Separated trust fabrics.** Agent transport mTLS (`:9443`), console TLS

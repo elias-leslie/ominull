@@ -1,15 +1,20 @@
-# Ominull
-Ominull is an endpoint telemetry, detection and containment hub for operators managing Linux and Windows devices. It pairs a fleet console, observed network evidence, device identity and bounded response controls with agents on each machine, all served from a self-hosted Linux hub.
+# Ominull roadmap
+
+Ominull brings Linux and Windows endpoint observations, detection and response into one self-hosted console. The [verification record](docs/PRODUCTION_READINESS.md) separates lab results from work that still needs a live environment.
 
 ## Now
-- Verify the public hosted route and Windows SSH push with release-signed packages before the hub-first rollout (plan: docs/PRODUCTION_READINESS.md)
+
+- Verify the hosted agent route and Windows OpenSSH installation with release-signed packages before a hub-first rollout. Follow the [release runbook](docs/RELEASE.md).
+
 ## Next
-- Trust fabric leftover: a full 12-hour owner dead-man timer has never been waited out; it held 39 minutes on Linux and 6 on Windows, and the 5-minute timer released on both. Unexplained on Windows 1.8.122: in one moved-hub drill, about a minute after isolate was sent, a lookup failed and another program on VM 110 reached the hub's real address (alert 138873ae); after the move that address was closed to it, and the next run didn't probe it before the move, so check whether isolation applied late or a path stayed open. Tested but not seen live: the Windows agent's hourly retry of a dropped certificate (plan: docs/TRUST_FABRIC.md)
+
+- Observe the full 12-hour offline recovery timer. Shorter tests confirmed automatic release after five minutes on both platforms. Confirm the Windows agent's hourly retry after a dropped certificate. Retest the timing of isolation around a hub address change, including the interval before the move. The [routed lab](docs/PRODUCTION_READINESS.md) confirmed the corrected behavior at both addresses. See [trust fabric](docs/TRUST_FABRIC.md).
+
 ## Later
-- Posture false failures seen Nov 8: `check_ssh` in packages/linux/security-baseline.sh runs `sshd -T`, which fails on an idle socket-activated sshd (no /run/sshd until the first login), so CT 190/191 and other Ubuntu 24.04 machines can read as failing after a reboot; gem's snapshot control can't pass on its ext4 root on thick LVM (the guests do have thin snapshots)
-- AI weak-point finder, on a small graph in the hub's own database, not BloodHound (evaluation: docs/BLOODHOUND_EVALUATION.md)
-- Household: back up the router and repair the approved parental, DNS and Ominull config; then IoT segmentation and DNS filtering (vault proposal direction-2026-10)
-- Phase 3: measured agent move from C to Go (owner Nov 8: skipped for now, reopen if C starts costing us; the Linux agent needs remote-admin parity before any switch), portable Go collector (Windows first), labeled Neri-lab drill harness, time-boxed Velociraptor benchmark
-- Phase 4: business line with paid certs, licensing, multi-tenant and macOS
-- Umbrella direction: a lean sensor-and-response fleet (vault proposal direction-2026-10)
-- Audit leftovers (Nov 8): rerun `scripts/update-linux-agents.sh 1.8.123` when linux-apps, linux-agent-work, linux-blackbox-vault and linux-neri-hunters start; when windows-laptop-85t7ci9j and windows-laptop-tjk0q7df next connect, check they report the engagement profile the hub has signed for them. Windows stays on 1.8.122: 1.8.123 is published but not rolled out because its Windows isolation changes are untested on real Windows (VM 110: rules back after a service restart, a reboot and removed filters; uninstall failing when isolation can't lift); test, then `ominullctl agents update`. Unproven: the workstation agent sent no software inventory yet, the old-hosts jump from 1.8.87 is untested, and a dead-man timer still restarts when the agent restarts. Known and left: owner isolation that never reached a host away over 24 h shows only as disagreeing; mesh releases past their grant may have the same gap as isolation had; 16 KiB package parameters fail with an error on the agent; fresh_install_test skips PowerShell because the release machine has no pwsh; response_jobs has no retention (235 rows)
+
+- Evaluate AI-assisted review of asset relationships using a small graph in the existing store. See the [design evaluation](docs/BLOODHOUND_EVALUATION.md).
+- Back up and validate the lab router configuration before testing network segmentation, parental controls and DNS filtering for unmanaged devices.
+- Revisit the C agent implementation only if maintenance costs warrant a measured migration. Assess Linux remote administration parity, a portable Windows-first collector, labeled lab exercises and a time-boxed Velociraptor comparison.
+- Evaluate commercial signing, licensing, multi-tenant deployment and macOS support.
+- Keep endpoint collection and response lightweight as the fleet grows.
+- Finish the [engineering audit](docs/audit-2026-11-06.md) follow-up. Check version and signed profile convergence on returning hosts, software inventory and the upgrade from 1.8.87. Before wider Windows rollout, verify service restart, reboot, filter restoration and uninstall during isolation on the release build. Check recovery timer behavior across service restarts, expired grants for offline hosts, mesh release and response job retention. Exercise the PowerShell bootstrap on a build host with PowerShell installed.
