@@ -502,9 +502,14 @@ func (s *Server) advancePlaybookHost(run *playbookRun, ep string, steps []*playb
 			continue
 		case "started":
 			job, err := s.responseStore.GetJob(run.Tenant, st.JobID)
-			if err != nil || job == nil {
+			if errors.Is(err, response.ErrJobNotFound) {
 				st.State, st.Result, *changed = "done", "failed", true
 				continue
+			}
+			if err != nil || job == nil {
+				// This job may still be running. Check again on the next tick.
+				log.Printf("[!] playbook run %s: cannot read step %d on %s: %v", run.ID, i+1, ep, err)
+				return true
 			}
 			pr := derivePackageRun(job, now)
 			if pr.State == "running" || pr.State == "waiting" && now.Before(run.Deadline.Add(packageRunGrace)) {
@@ -535,7 +540,11 @@ func (s *Server) advancePlaybookHost(run *playbookRun, ep string, steps []*playb
 		if i > 0 && steps[i-1].HoldUntil != nil && !s.backFromRestart(ep, *steps[i-1].HoldUntil, now) {
 			return true
 		}
-		job, err := s.responseStore.CreateJob(run.Tenant, ep, response.ActionKindScriptExec, run.Requester, st.Grant, run.Steps[i].Item, "")
+		// A restart or failed progress save can leave this step pending after
+		// its job was queued. Keep the key distinct from regular maintenance
+		// run keys so waitLook still follows the whole playbook.
+		key := fmt.Sprintf("playbook:%s/%s/%d", run.ID, ep, i)
+		job, err := s.responseStore.CreateJob(run.Tenant, ep, response.ActionKindScriptExec, run.Requester, st.Grant, run.Steps[i].Item, key)
 		if err != nil {
 			log.Printf("[!] playbook run %s: step %d on %s not started: %v", run.ID, i+1, ep, err)
 			return true // tried again next tick

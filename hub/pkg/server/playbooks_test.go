@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -166,6 +167,77 @@ func TestPlaybookRunInOrder(t *testing.T) {
 	}
 	if srv.playbookBusyHosts()["ep-lap"] {
 		t.Fatal("a finished run still holds the machine")
+	}
+}
+
+func TestPlaybookWaitsForReadableJob(t *testing.T) {
+	t.Parallel()
+	srv := playbookTestServer(t)
+	if w := adminDo(srv, http.MethodPut, "/api/v1/maintenance/playbooks", testPlaybook); w.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", w.Code, w.Body.String())
+	}
+	id, _ := startPlaybook(t, srv, `{"playbook_id":"weekly-tidy","endpoint_ids":["ep-lap"]}`)
+	jobID := srv.playbookRunView(id).Hosts["ep-lap"][0].JobID
+	// Force a scan error for just this row, leaving the queue writable.
+	db := srv.store.DB()
+	if _, err := db.Exec("UPDATE response_jobs SET attempt = NULL WHERE id = ?", jobID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.responseStore.GetJob("default", jobID); err == nil || errors.Is(err, response.ErrJobNotFound) {
+		t.Fatalf("expected a job read error, got %v", err)
+	}
+	srv.advancePlaybookRuns(time.Now().UTC())
+	steps := srv.playbookRunView(id).Hosts["ep-lap"]
+	if steps[0].State != "started" || steps[0].JobID != jobID || steps[1].State != "pending" {
+		t.Fatalf("advanced despite unreadable job: %+v", steps)
+	}
+	if _, err := db.Exec("UPDATE response_jobs SET attempt = 0 WHERE id = ?", jobID); err != nil {
+		t.Fatal(err)
+	}
+	if n := finishJobs(t, srv, "ep-lap"); n != 1 {
+		t.Fatalf("expected only the original job, got %d", n)
+	}
+	srv.advancePlaybookRuns(time.Now().UTC())
+	steps = srv.playbookRunView(id).Hosts["ep-lap"]
+	if steps[0].Result != "ok" || steps[1].State != "started" {
+		t.Fatalf("did not resume after recovery: %+v", steps)
+	}
+}
+
+func TestPlaybookReusesJobAfterFailedProgressSave(t *testing.T) {
+	t.Parallel()
+	srv := playbookTestServer(t)
+	if w := adminDo(srv, http.MethodPut, "/api/v1/maintenance/playbooks", testPlaybook); w.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", w.Code, w.Body.String())
+	}
+	// Allow the initial insert, then fail the progress update after dispatch.
+	db := srv.store.DB()
+	if _, err := db.Exec(`CREATE TRIGGER reject_progress BEFORE UPDATE ON settings
+		WHEN NEW.key = 'maintenance.playbook_runs' BEGIN SELECT RAISE(ABORT, 'fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := startPlaybook(t, srv, `{"playbook_id":"weekly-tidy","endpoint_ids":["ep-lap"]}`)
+	if _, err := db.Exec("DROP TRIGGER reject_progress"); err != nil {
+		t.Fatal(err)
+	}
+	if step := srv.playbookRunView(id).Hosts["ep-lap"][0]; step.State != "pending" {
+		t.Fatalf("expected stale progress, got %+v", step)
+	}
+	if n := finishJobs(t, srv, "ep-lap"); n != 1 {
+		t.Fatalf("expected a dispatched job, got %d", n)
+	}
+	srv.advancePlaybookRuns(time.Now().UTC())
+	if n := finishJobs(t, srv, "ep-lap"); n != 0 {
+		t.Fatalf("replaying pending progress queued %d extra jobs", n)
+	}
+	wait := srv.waitLook("default", []string{id}, time.Now().UTC())
+	if len(wait.Entries) != 1 || wait.Entries[0].RunID != id || wait.AllFinal {
+		t.Fatalf("wait lost track of the remaining steps: %+v", wait)
+	}
+	srv.advancePlaybookRuns(time.Now().UTC())
+	steps := srv.playbookRunView(id).Hosts["ep-lap"]
+	if steps[0].Result != "ok" || steps[1].State != "started" {
+		t.Fatalf("did not recover the completed job: %+v", steps)
 	}
 }
 
