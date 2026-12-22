@@ -6,7 +6,9 @@ Ominull is a self-hosted console for investigating network activity and containi
 
 [Explore a synthetic fleet](https://elias-leslie.github.io/portfolio/console/?demo=true#/traffic) · [Try the Aico walkthrough](https://elias-leslie.github.io/portfolio/#demo) · [Read the engineering guide](docs/engineering-guide.md)
 
-[![Ominull asset inventory in demo mode, with synthetic hosts grouped by site](docs/images/ominull-console-demo.png)](https://elias-leslie.github.io/portfolio/console/?demo=true#/traffic)
+[![Ominull traffic view with a sample connection attributed to the Log cleanup session and a preview of the agent rule](docs/images/ominull-console-demo.png)](https://elias-leslie.github.io/portfolio/console/?demo=true#/traffic)
+
+**Try the investigation.** [Filter for AI sessions](https://elias-leslie.github.io/portfolio/console/?demo=true#/traffic?mark=agent) and select **Log cleanup**. The detail panel connects `curl` to the session that started it, the destination `paste.example.net` and a rule that would flag the connection. The data is synthetic. The public demo cannot issue commands.
 
 ## One machine, two AI sessions
 
@@ -27,29 +29,35 @@ On Linux, Ominull uses process ancestry and an [Aico](https://github.com/elias-l
 
 The hub embeds the operator UI and SQLite store. Native C agents sample TCP socket counters and observe UDP through [eBPF on Linux](agent/linux/bpf/udp.bpf.c) and ETW on Windows. Host isolation uses Linux firewall rules or [Windows Filtering Platform](agent/windows/wfp_user.c).
 
+**What if the hub fails mid-operation?** A failed playbook progress save can leave work queued. Ominull reuses the job for that step on retry. The [engineering guide](docs/engineering-guide.md#what-happens-when-a-request-fails) also covers telemetry retries, the limits of duplicate protection and native agent payload sizes.
+
 ## Measured performance
 
 These measurements describe repeatable local workloads. Fleet performance depends on traffic and hardware.
 
 | Storage operation | Before | After |
 | --- | ---: | ---: |
+| [One simulated day of listener storage](docs/PRODUCTION_READINESS.md#performance-evidence), 92,160 observations | 49.27 MiB | 1.14 MiB |
 | [First-seen destination lookup](hub/pkg/storage/destination_history_test.go), 100,000 synthetic profiles | 21 ms | 11 µs |
 | [Baseline resolution](hub/pkg/storage/baseline_resolution_performance_test.go), 1,000 unrelated policies | 9 ms | 27 µs |
 
-## Getting started
+## Run the demo offline
 
-For a first look, [open the read-only console](https://elias-leslie.github.io/portfolio/console/?demo=true#/traffic). It runs in the browser with invented data.
-
-For a real fleet, build the Debian-family hub and Linux agent packages and the Windows MSI using the [release runbook](docs/RELEASE.md). Signed binaries are not distributed through GitHub Releases. Set up your own release key pair and pin its public key in the agent before building.
-
-After verifying the signed package, replace RELEASE_VERSION below with your version.
+From the repository root, run the following with Python 3.10 or newer. Open the printed path in a browser. No package installation, account, signing key or network service is needed.
 
 ```bash
-sudo apt install ./ominull-hub_RELEASE_VERSION_amd64.deb
-sudo ominullctl setup-token
+python3 scripts/export-demo.py
 ```
 
-Open `http://127.0.0.1:9999/setup` on the hub or through a private port forward. Follow the [installation guide](docs/project-guide.md#install-the-hub) for enrollment, trust bundles, agent verification and response prerequisites.
+The exporter writes `build/demo/index.html` and its local assets. It uses the console’s fixtures, removes the live client and disables writes. Reloading the page resets the demo data.
+
+## Deploying your own hub
+
+Start with [building and signing the packages](docs/RELEASE.md#first-build-from-source), then follow the [hub installation guide](docs/project-guide.md#install-the-hub). GitHub Releases does not distribute signed binaries. An independent deployment needs its own release signer and matching public verification material in the hub and both agents.
+
+**Plan network access before installation.** The packaged HTTP listener defaults to `:9999` on all interfaces. Keep setup on a private network with restricted access. Opening the loopback address alone does not limit who can reach the listener.
+
+The demo illustrates operator workflows. Real response features are [gated separately](docs/project-guide.md#response-readiness) and require a signed trust bundle. Use the default tenant for native response. Review the [remaining release checks](docs/PRODUCTION_READINESS.md#release-evidence-still-needed) before rollout.
 
 ## Development and verification
 
@@ -61,11 +69,11 @@ go vet ./...
 go test ./pkg/storage -run '^$' -bench 'BenchmarkFirstSeenDestination|BenchmarkBaselineResolution'
 ```
 
-See [testing](TESTING.md) for browser, agent and package coverage. Some development records refer to the author’s private `st` CLI. The [project guide](docs/project-guide.md#build-test-and-release) lists the underlying commands.
+The [CI workflow](.github/workflows/ci.yml) exercises Go race detection, native Linux and Windows fixtures, comparisons between C and Rust parsers, package identities and the console in Chromium, Firefox and WebKit. The [testing guide](TESTING.md#local-gates) lists the local commands. [Field verification](docs/PRODUCTION_READINESS.md) tracks what has been observed on installed systems.
 
 ## Documentation
 
-- [Architecture, performance and limitations](docs/engineering-guide.md) · [Engineering audit](docs/audit-2026-11-06.md)
+- [Architecture, performance and limitations](docs/engineering-guide.md) · [November audit and follow-up](docs/audit-2026-11-06.md)
 - [Trust fabric](docs/TRUST_FABRIC.md) · [Response threat model](docs/RESPONSE_THREAT_MODEL_AND_TRUSTED_ORIGIN.md)
 - [Maintenance packages](docs/MAINTENANCE_PACKAGES.md) · [Remote screen](docs/REMOTE_SCREEN.md) · [Script supervisor](docs/RESPONSE_SUPERVISOR.md)
 - [Security policy](SECURITY.md) · [Business Source License 1.1](LICENSE)
