@@ -466,6 +466,14 @@ body[data-section="traffic"] #view {
     padding: var(--s-2);
     height: auto;
   }
+  .tf-panel {
+    position: fixed;
+    inset: 0;
+    width: auto;
+    border-left: 0;
+    z-index: var(--z-drawer-panel);
+    overscroll-behavior: contain;
+  }
   .tf-filter-toggle {
     display: inline-flex;
     flex: none;
@@ -565,7 +573,9 @@ body[data-section="traffic"] #view {
   padding: 0;
 }
 .tf-sessions .tg-badge {
+  display: inline-block;
   margin-left: 6px;
+  white-space: nowrap;
 }
 .tf-rules-mode {
   margin-left: 4px;

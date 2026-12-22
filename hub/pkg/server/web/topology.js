@@ -900,18 +900,34 @@
         );
       }
       tooltip.hidden = false;
+      tooltip.removeAttribute("data-passive");
       tooltipState = { id, point, trigger };
       const area = viewport.getBoundingClientRect();
-      tooltip.style.left =
-        Math.max(
-          8,
-          Math.min(point.x + 12, area.width - tooltip.offsetWidth - 8),
-        ) + "px";
-      tooltip.style.top =
-        Math.max(
-          8,
-          Math.min(point.y + 12, area.height - tooltip.offsetHeight - 8),
-        ) + "px";
+      const tipW = tooltip.offsetWidth;
+      const tipH = tooltip.offsetHeight;
+      let left = Math.max(8, Math.min(point.x + 12, area.width - tipW - 8));
+      let top = Math.max(8, Math.min(point.y + 12, area.height - tipH - 8));
+      if (trigger) {
+        const tr = trigger.getBoundingClientRect();
+        const tLeft = tr.left - area.left;
+        const tRight = tr.right - area.left;
+        const tTop = tr.top - area.top;
+        const tBottom = tr.bottom - area.top;
+        const gap = 8;
+        if (tBottom + gap + tipH <= area.height - 8) {
+          top = tBottom + gap;
+        } else if (tTop - gap - tipH >= 8) {
+          top = tTop - gap - tipH;
+        } else {
+          left = Math.max(8, tLeft - gap - tipW);
+          top = Math.max(8, Math.min(tTop, area.height - tipH - 8));
+        }
+        const overlaps =
+          left < tRight && left + tipW > tLeft && top < tBottom && top + tipH > tTop;
+        if (overlaps) tooltip.setAttribute("data-passive", "true");
+      }
+      tooltip.style.left = left + "px";
+      tooltip.style.top = top + "px";
       if (trigger) {
         tooltipTrigger = trigger;
         trigger.setAttribute("aria-describedby", tooltip.id);
@@ -1379,6 +1395,7 @@
         const b = button(
           "Inspect",
           () => {
+            hideTooltip();
             selected = id;
             inspect();
           },

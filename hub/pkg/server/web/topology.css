@@ -554,6 +554,9 @@ body[data-section="topology"] #view {
 .tg-tooltip-finding {
   color: var(--crit);
 }
+.tg-tooltip[data-passive="true"] {
+  pointer-events: none;
+}
 
 @media (max-width: 1100px) {
   .tg-workspace {

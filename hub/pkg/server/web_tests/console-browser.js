@@ -665,6 +665,165 @@
    assert(a.emptyFleet(true).textContent.includes('could not be read'),'A failed read looks like an empty fleet');
   } finally { a.state.assetsLoaded=loaded; }
  });
+ await check('Filtered Traffic keeps measured byte totals, outside finding count, session search and egress mode', async () => {
+  const saved=a.state.trafficFilter;
+  const chip=label=>[...document.querySelectorAll('.tf-filters .tg-chip')].find(b=>b.querySelector('span')&&b.querySelector('span').textContent===label);
+  const rows=()=>[...document.querySelectorAll('.tf-table tbody tr')];
+  try {
+   a.state.trafficFilter={range:'1h'}; a.state.trafficConversations=null; a.state.section='traffic'; a.render(); a.refresh();
+   for(let i=0;i<100&&!rows().length;i++) await wait();
+   chip('Agents').click();
+   for(let i=0;i<100&&rows().length!==1;i++) await wait();
+   const sum=document.querySelector('.tf-summary').textContent;
+   assert(!/\?/.test(sum),'Filtered Traffic lost byte totals: '+sum);
+   assert(document.querySelector('.tf-outside').textContent.includes('3 open findings outside this view'),'Outside finding count ignored mark filter: '+sum);
+   rows()[0].querySelector('.tf-open').click(); await wait();
+   const badge=document.querySelector('.tf-sessions .tg-badge');
+   assert(badge&&badge.textContent==='would flag'&&badge.getClientRects().length===1,'Observe badge wrong or split: '+(badge&&badge.textContent));
+   document.querySelector('.tf-panel .tg-close').click(); await wait();
+   [...document.querySelectorAll('.tf-filters .btn')].find(b=>b.textContent==='Clear filters').click();
+   for(let i=0;i<100&&rows().length<=1;i++) await wait();
+   const box=document.querySelector('.tf-search');
+   box.focus(); box.value='Log cleanup'; box.dispatchEvent(new Event('input',{bubbles:true}));
+   for(let i=0;i<100&&!(rows().length===1&&/Log cleanup/.test(rows()[0].textContent));i++) await wait();
+   assert(rows().length===1&&/Log cleanup/.test(rows()[0].textContent),'Session search missed agent session');
+   box.value=''; box.dispatchEvent(new Event('input',{bubbles:true}));
+   for(let i=0;i<100&&rows().length<=1;i++) await wait();
+   chip('Inbound').click();
+   for(let i=0;i<100&&rows().length!==4;i++) await wait();
+   assert(!/\?/.test(document.querySelector('.tf-summary').textContent),'Inbound Traffic lost byte totals');
+   rows()[0].querySelector('.tf-open').click();
+   for(let i=0;i<100&&!document.querySelector('.tf-flow');i++) await wait();
+   document.querySelector('.tf-flow').click(); await wait();
+   assert(/INBOUND/.test(document.querySelector('.sheet').textContent),'Inbound flow reported as OUTBOUND');
+   assert(document.querySelector('.sheet .attribution-badge').dataset.status==='authoritative','Demo flow used unknown attribution status');
+   a.closeAllSheets(); await wait();
+   const tuningBefore=await a.request('/api/v1/detection/tuning');
+   document.querySelector('button[aria-label="Edit agent rules"]').click();
+   for(let i=0;i<100&&!document.querySelector('.sheet select[aria-label="How the rules apply"]');i++) await wait();
+   const modeSel=document.querySelector('.sheet select[aria-label="How the rules apply"]');
+   modeSel.value='enforce'; modeSel.dispatchEvent(new Event('change',{bubbles:true}));
+   [...document.querySelectorAll('.sheet-foot button')].find(b=>b.textContent==='Save').click();
+   for(let i=0;i<100&&document.querySelector('button[aria-label="Edit agent rules"]').dataset.mode!=='enforce';i++) await wait();
+   const tuningAfter=await a.request('/api/v1/detection/tuning');
+   assert(tuningAfter.tuning.beacon_score_threshold===tuningBefore.tuning.beacon_score_threshold,'Saving agent rules wiped unrelated tuning fields');
+   assert(document.querySelector('button[aria-label="Edit agent rules"]').dataset.mode==='enforce','Rules button stayed observe after saving enforce');
+   await a.request('/api/v1/detection/tuning','POST',{agent_egress_policy:tuningBefore.tuning.agent_egress_policy});
+  } finally {
+   a.closeAllSheets(); a.state.trafficFilter=saved; a.state.section='assets'; a.render();
+  }
+ });
+ await check('Flow filter actions close Asset full view, update Traffic URL and filter rows', async () => {
+  const saved=a.state.trafficFilter;
+  try {
+   const target=a.state.assets.find(x=>x.endpoint&&x.endpoint.id==='linux-dmz-web-01')||a.state.assets.find(x=>x.endpoint);
+   assert(target,'No managed asset available');
+   a.state.routeTab='network'; a.state.routeTabKey=target.key; a.openRoute(target.key);
+   for(let i=0;i<100&&![...document.querySelectorAll('.route button')].some(b=>b.textContent==='Inspect');i++) await wait();
+   [...document.querySelectorAll('.route button')].find(b=>b.textContent==='Inspect').click(); await wait();
+   const procBtn=[...document.querySelectorAll('.sheet-foot button')].find(b=>/^Filter by Process/.test(b.textContent));
+   assert(procBtn,'Missing Filter by Process button');
+   const wanted=procBtn.textContent.replace(/^Filter by Process \(|\)$/g,'');
+   procBtn.click();
+   for(let i=0;i<100&&(document.querySelector('.route')||!document.querySelector('.tf-table tbody tr'));i++) await wait();
+   assert(!document.querySelector('.route'),'Asset full view stayed open over Traffic');
+   assert(a.state.section==='traffic'&&/[?&]process=/.test(location.hash),'Traffic URL missing process filter: '+location.hash);
+   const rows=[...document.querySelectorAll('.tf-table tbody tr .tf-open')];
+   assert(rows.length>0&&rows.every(r=>r.textContent.includes(wanted)),'Process filter did not filter conversations for '+wanted);
+   const bare=a.state.assets.find(x=>!x.endpoint&&x.ip);
+   a.state.routeTab='network'; a.state.routeTabKey=bare.key; a.openRoute(bare.key); await wait();
+   [...document.querySelectorAll('.route button')].find(b=>b.textContent==='View host traffic').click();
+   for(let i=0;i<100&&!document.querySelector('.tf-empty');i++) await wait();
+   assert(document.querySelectorAll('.tf-table tbody tr').length===0&&/[?&]src_ip=/.test(location.hash),'Unmanaged host traffic did not filter by src_ip');
+  } finally {
+   a.closeAllSheets(); a.closeRoute(); a.state.trafficFilter=saved; a.state.section='assets'; a.render();
+  }
+ });
+ await check('Mobile Traffic panel stays visible when scrolled and mobile Assets selection bar stays inside viewport', async () => {
+  const frame=document.createElement('iframe');
+  frame.style.cssText='width:390px;height:720px;position:fixed;top:0;left:0;border:0';
+  frame.src='/?demo=true#/traffic';
+  try {
+   document.body.appendChild(frame);
+   await new Promise(r=>frame.onload=r);
+   const doc=frame.contentDocument, w=frame.contentWindow;
+   for(let i=0;i<60&&doc.querySelectorAll('.tf-table tbody tr').length<10;i++) await wait();
+   const rows=[...doc.querySelectorAll('.tf-table tbody tr')];
+   rows[rows.length-1].scrollIntoView({block:'center'}); await wait();
+   rows[rows.length-1].querySelector('.tf-open').click(); await wait();
+   const panel=doc.querySelector('.tf-panel'), head=doc.querySelector('.tf-panel-head');
+   const hr=head.getBoundingClientRect();
+   assert(w.getComputedStyle(panel).position==='fixed'&&hr.top>=0&&hr.bottom<=720,'Scrolled mobile Traffic panel opened off-screen: '+hr.top+'..'+hr.bottom);
+   const allWith=[...panel.querySelectorAll('.tf-actions button')].find(b=>/All traffic with/.test(b.textContent));
+   allWith.click(); await wait();
+   assert(doc.querySelector('.tf-workspace').dataset.panel!=='open','Mobile overlay panel stayed open over filtered list');
+   w.audit.go('assets');
+   for(let i=0;i<60&&!doc.querySelector('.assets-table tbody tr.row');i++) await wait();
+   const cbs=[...doc.querySelectorAll('.assets-table tbody tr.row input[type=checkbox]')];
+   cbs[0].click();
+   const unm=[...doc.querySelectorAll('.assets-table tbody tr.row')].find(r=>/Install/.test(r.textContent)).querySelector('input[type=checkbox]');
+   unm.click(); await wait();
+   const fab=doc.querySelector('.assets-floating-bar').getBoundingClientRect();
+   assert(fab.left>=0&&fab.right<=390,'Mobile floating action bar overflowed viewport: '+fab.left+'..'+fab.right);
+  } finally { frame.remove(); }
+ });
+ await check('Demo Topology binds endpoint ids and OS processes, and list tooltip never covers Inspect', async () => {
+  const saved=a.state.section;
+  try {
+   const ws=await a.request('/api/v1/topology/workspace?window=24h');
+   assert(ws.nodes.filter(n=>n.type==='managed').every(n=>!!n.endpoint_id),'Managed topology node missing endpoint_id');
+   assert(ws.conversations.every(c=>!!c.endpoint_id),'Topology conversation missing endpoint_id');
+   const epsByIp=Object.fromEntries(a.state.endpoints.map(e=>[e.ip,e]));
+   assert(ws.conversations.every(c=>{const ep=epsByIp[c.source];return !(ep&&/linux|debian|ubuntu/i.test(ep.os||'')&&/^[A-Z]:\\|^System$/i.test(c.process||''));}),'Linux topology edge attributed to Windows process');
+   assert(/powershell\.exe$/i.test(ws.conversations.find(c=>c.target==='198.51.100.22').process),'Blocked IOC topology edge lost powershell.exe');
+   a.state.section='topology'; a.render(); await new Promise(r=>setTimeout(r,600));
+   const listBtn=[...document.querySelectorAll('.tg-workspace button')].find(b=>/List/i.test(b.textContent));
+   listBtn.click(); await wait();
+   const inspects=[...document.querySelectorAll('.tg-list button')].filter(b=>b.textContent==='Inspect');
+   const last=inspects[inspects.length-1];
+   document.getElementById('toasts').replaceChildren();
+   last.scrollIntoView({block:'center'}); await wait();
+   last.dispatchEvent(new MouseEvent('mouseenter',{bubbles:true})); await wait();
+   const r=last.getBoundingClientRect();
+   const tip=document.getElementById('topology-tooltip'), tr=tip.getBoundingClientRect();
+   assert(!tip.hidden&&(tr.right<=r.left||tr.left>=r.right||tr.bottom<=r.top||tr.top>=r.bottom),'Tooltip overlapped Inspect button');
+   const hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
+   assert(hit===last||last.contains(hit),'Tooltip covered Inspect button: '+(hit&&hit.className));
+   last.click(); await wait();
+   assert(document.getElementById('topology-tooltip').hidden,'Clicking Inspect left tooltip visible');
+  } finally { a.state.section=saved; a.render(); }
+ });
+ await check('Filtered Alerts crumb separates matching from fleet open, Linux baseline stays Linux, and READ_ONLY disables write actions', async () => {
+  const saved={sec:a.state.section,af:a.state.alertsFilter};
+  try {
+   a.state.alertsFilter={page:1,limit:50,endpoint_id:'win11-corp-exec',unacknowledged_only:true};
+   a.state.section='alerts'; await a.refresh(); a.render();
+   assert(/2 matching · 3 open in fleet/.test(document.getElementById('crumb-sub').textContent),'Filtered alerts crumb mismatched: '+document.getElementById('crumb-sub').textContent);
+   a.state.alertsFilter={page:1,limit:50,unacknowledged_only:true};
+   await a.refresh(); a.render();
+   assert(/3 total · 3 open/.test(document.getElementById('crumb-sub').textContent),'Unfiltered alerts crumb stuck on stale total: '+document.getElementById('crumb-sub').textContent);
+   const ms=await a.request('/api/v1/maintenance/settings');
+   const lin=ms.packages.find(p=>p.name==='linux-security-baseline');
+   assert(lin&&lin.platform==='linux'&&lin.description,'Linux security baseline wrong platform or blank note: '+JSON.stringify(lin));
+   const frame=document.createElement('iframe');
+   frame.style.cssText='width:1200px;height:800px;position:fixed;left:-2000px';
+   frame.src='/?demo=true&role=auditor#/policy';
+   try {
+    document.body.appendChild(frame);
+    await new Promise(r=>frame.onload=r);
+    const w=frame.contentWindow, doc=frame.contentDocument;
+    for(let i=0;i<60&&!(w.audit&&w.audit.state.meshPeers.length);i++) await wait();
+    const btn=t=>[...doc.querySelectorAll('#view button')].find(b=>b.textContent.trim()===t);
+    assert(btn('Release')&&btn('Release').disabled,'Auditor can click Policy mesh Release');
+    assert(btn('Sync feeds')&&btn('Sync feeds').disabled,'Auditor can click Policy Sync feeds');
+    w.audit.go('response'); await wait(); await wait();
+    assert(btn('New script')&&btn('New script').disabled,'Auditor can click Response New script');
+    w.audit.go('forensics'); await wait(); await wait();
+    assert(btn('Collect Forensics…')&&btn('Collect Forensics…').disabled,'Auditor can click Collect Forensics');
+    assert(btn('Sync Feeds…')&&btn('Sync Feeds…').disabled,'Auditor can click Forensics Sync Feeds');
+   } finally { frame.remove(); }
+  } finally { a.state.alertsFilter=saved.af; a.state.section=saved.sec; await a.refresh(); a.render(); }
+ });
  a.state.section='assets';a.render();
  return results;
 })()

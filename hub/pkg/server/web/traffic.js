@@ -415,8 +415,14 @@
         }
       }
       if (cv) summary.append(shown);
-      /* The rail counts every open finding; say when some are not in this list. */
-      const outside = cv ? api.openAlertCount() - ((cv.counts && cv.counts.open_findings) || 0) : 0;
+      /* The rail counts every open finding; say when some are not in this list.
+         counts.open_findings is taken before mark/dir filters, so sum the
+         rendered rows whenever the list is complete or narrowed by mark/dir. */
+      const rows = (cv && cv.conversations) || [];
+      const rowOpen = rows.reduce((n, r) => n + ((r.findings && r.findings.open) || 0), 0);
+      const countsOpen = (cv && cv.counts && cv.counts.open_findings) || 0;
+      const shownOpen = !cv ? 0 : !cv.truncated ? rowOpen : ((!f.mark || f.mark === "flagged") && !f.dir ? countsOpen : rowOpen);
+      const outside = cv ? api.openAlertCount() - shownOpen : 0;
       if (outside > 0)
         summary.append(el("button", { type: "button", class: "tf-link tf-stat tf-outside", title: "Open findings this list doesn't show: older than this window, filtered out, or not about a conversation. Opens Alerts", onclick: () => api.showAlerts() }, icon("i-alert"), el("span", { text: plural(outside, "open finding", "open findings") + " outside this view" })));
       const ws0 = when((cv || ov).window_start),
@@ -636,6 +642,7 @@
         if (b) b.setAttribute("aria-expanded", String(on));
       });
       renderPanel();
+      panel.scrollTop = 0;
       ws.dataset.panel = "open";
       panel.focus({ preventScroll: true });
     }
@@ -677,11 +684,15 @@
           : null,
       );
       fact("Service", el("span", { text: c.port + "/" + c.protocol + " · " + (c.direction === "in" ? "peer connected in" : "host connected out") }));
+      function filterFromPanel(patch) {
+        if (window.matchMedia && window.matchMedia("(max-width: 820px)").matches) closePanel();
+        api.onFilter(patch);
+      }
       if ((c.sessions || []).length) {
         fact("Agent sessions", el("ul", { class: "tf-sessions" }, ...c.sessions.map((p) => el("li", {},
-          el("button", { type: "button", class: "tf-link", text: sessionLabel(p), title: "Show only this session (" + p.key + (p.project ? ", " + p.project : "") + ")", onclick: () => api.onFilter({ session: p.key, limit: 0 }) }),
+          el("button", { type: "button", class: "tf-link", text: sessionLabel(p), title: "Show only this session (" + p.key + (p.project ? ", " + p.project : "") + ")", onclick: () => filterFromPanel({ session: p.key, limit: 0 }) }),
           el("span", { class: "tf-dim", text: " " + plural(p.flows, "flow", "flows") + (p.measured_flows ? " · " + bytes(p.bytes_out) + " out" : "") }),
-          p.verdict ? el("span", { class: "tg-badge", "data-tone": p.verdict.action === "allow" ? "" : p.verdict.live ? (p.verdict.action === "block" ? "crit" : "warn") : "info", title: "Agent rule " + p.verdict.rule + (p.verdict.live ? "" : ": not switched on here"), text: p.verdict.action }) : null,
+          p.verdict ? el("span", { class: "tg-badge", "data-tone": p.verdict.action === "allow" ? "" : p.verdict.live ? (p.verdict.action === "block" ? "crit" : "warn") : "info", title: "Agent rule " + p.verdict.rule + (p.verdict.live ? "" : ": not switched on here"), text: p.verdict.action === "allow" || p.verdict.live ? p.verdict.action : "would " + p.verdict.action }) : null,
         ))));
       } else if (c.runtime) {
         fact("Agent", el("span", { text: c.runtime }), el("span", { class: "tf-dim", title: "This agent version doesn't say which session it belongs to", text: " no session named" }));
@@ -721,7 +732,7 @@
         { class: "tf-actions" },
         el("button", { type: "button", class: "btn tg-button", onclick: () => api.openHost(c.endpoint_id) }, icon("i-external"), el("span", { text: "Open host" })),
         el("button", { type: "button", class: "btn tg-button", onclick: () => api.showTopology(c) }, icon("i-topology"), el("span", { text: "Show in Topology" })),
-        el("button", { type: "button", class: "btn tg-button", onclick: () => api.onFilter({ dst_ip: c.peer_ip, limit: 0 }) }, icon("i-search"), el("span", { text: "All traffic with " + c.peer_ip })),
+        el("button", { type: "button", class: "btn tg-button", onclick: () => filterFromPanel({ dst_ip: c.peer_ip, limit: 0 }) }, icon("i-search"), el("span", { text: "All traffic with " + c.peer_ip })),
         el("button", { type: "button", class: "btn tg-button", onclick: () => api.copy(c.peer_ip) }, icon("i-copy"), el("span", { text: "Copy peer address" })),
       );
 

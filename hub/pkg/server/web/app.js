@@ -1028,13 +1028,34 @@
     return { hours: hours, start: end - hours * 3600000, end: end, scale: Math.min(1, hours / 24) };
   }
 
+  function demoEpIP(id) {
+    var ep = arrayOf(DEMO_CACHE && DEMO_CACHE["/api/v1/endpoints"]).filter(function (e) { return e.id === id; })[0];
+    return (ep && ep.ip) || "";
+  }
+  function demoFlowUser(c) {
+    return /\\/.test(c.process_path || "") ? "CORP\\analyst" : "www-data";
+  }
+
   function demoTrafficConversations(q) {
     var w = demoTrafficWindow(q);
     var needle = (q.get("q") || "").toLowerCase();
     var mark = q.get("mark") || "", dir = q.get("dir") || "";
     var limit = Number(q.get("limit")) || 300;
+    var policy = (demoTuning().tuning || {}).agent_egress_policy || {};
+    var egressMode = policy.mode === "enforce" ? "enforce" : "observe";
+    var blockEps = arrayOf(policy.block_endpoints);
     var counts = { all: 0, flagged: 0, open: 0, "new": 0, blocked: 0, out: 0, "in": 0, agent: 0, policy: 0 };
     var totals = {};
+    var fProc = (q.get("process") || "").toLowerCase();
+    var fDomain = (q.get("domain") || "").toLowerCase();
+    var fCountry = (q.get("country") || "").toUpperCase();
+    var fProto = (q.get("protocol") || "").toUpperCase();
+    var fDir = (q.get("direction") || "").toUpperCase();
+    var fAction = (q.get("action") || "").toUpperCase();
+    var fUser = q.get("user") || q.get("user_identity") || "";
+    var fHash = q.get("hash") || q.get("executable_sha256") || "";
+    var fAttr = q.get("attribution") || q.get("attribution_status") || "";
+    var fMeasured = q.get("measured_only") === "true" || q.get("measured_only") === "1";
     var rows = demoTrafficRows().filter(function (r) { return r.last_min <= w.hours * 60; }).map(function (r) {
       var first = Math.min(r.first_min, w.hours * 60);
       var c = Object.assign({}, r, {
@@ -1046,17 +1067,38 @@
       });
       c.measured_flows = r.measured_flows ? c.flows : 0;
       c.blocked = Math.min(c.flows, r.blocked);
-      ["bytes_in", "bytes_out"].forEach(function (k) { c[k] = Math.round(r[k] * Math.max(w.scale, first / 1440)); });
-      if (c.sessions) c.sessions = c.sessions.map(function (p) { return Object.assign({}, p, { flows: c.flows, measured_flows: c.measured_flows, bytes_in: c.bytes_in, bytes_out: c.bytes_out }); });
+      ["bytes_in", "bytes_out"].forEach(function (k) { c[k] = c.measured_flows ? Math.round(r[k] * Math.max(w.scale, first / 1440)) : 0; });
+      if (c.verdict) {
+        var live = c.verdict.action === "block" ? (egressMode === "enforce" && blockEps.indexOf(c.endpoint_id) >= 0) : egressMode === "enforce";
+        c.verdict = Object.assign({}, c.verdict, { live: live });
+      }
+      if (c.sessions) c.sessions = c.sessions.map(function (p) {
+        var pv = p.verdict ? Object.assign({}, p.verdict, { live: p.verdict.action === "block" ? (egressMode === "enforce" && blockEps.indexOf(c.endpoint_id) >= 0) : egressMode === "enforce" }) : null;
+        return Object.assign({}, p, { flows: c.flows, measured_flows: c.measured_flows, bytes_in: c.bytes_in, bytes_out: c.bytes_out, verdict: pv });
+      });
       delete c.first_min; delete c.last_min;
       return c;
     }).filter(function (c) {
       if (q.get("endpoint_id") && c.endpoint_id !== q.get("endpoint_id")) return false;
+      if (q.get("src_ip") && demoEpIP(c.endpoint_id) !== q.get("src_ip")) return false;
       if (q.get("dst_ip") && c.peer_ip !== q.get("dst_ip")) return false;
       if (q.get("port") && String(c.port) !== q.get("port")) return false;
+      if (fProc && c.process.toLowerCase() !== fProc && c.process_path.toLowerCase() !== fProc && c.process_path.toLowerCase().indexOf("/" + fProc) < 0 && c.process_path.toLowerCase().indexOf("\\" + fProc) < 0) return false;
+      if (fDomain && String(c.peer_name || "").toLowerCase().indexOf(fDomain) < 0) return false;
+      if (fCountry && String(c.country || "").toUpperCase() !== fCountry) return false;
+      if (fProto && String(c.proto) !== fProto && String(c.protocol || "").toUpperCase() !== fProto) return false;
+      if (fDir && ((fDir === "IN" || fDir === "INBOUND") ? c.direction !== "in" : c.direction !== "out")) return false;
+      if (fAction && (fAction === "BLOCK" ? !c.blocked : c.flows <= c.blocked)) return false;
+      if (fUser && demoFlowUser(c) !== fUser) return false;
+      if (fHash) return false;
+      if (fAttr && fAttr !== "authoritative") return false;
+      if (fMeasured && !c.measured_flows) return false;
       arrayOf(c.sessions).forEach(function (p) { totals[p.key] = totals[p.key] || { key: p.key, tool: p.tool, name: p.name, project: p.project, rows: 0, flows: 0, bytes_out: 0 }; totals[p.key].rows++; totals[p.key].flows += p.flows; totals[p.key].bytes_out += p.bytes_out; });
       if (q.get("session") && !arrayOf(c.sessions).some(function (p) { return p.key === q.get("session"); })) return false;
-      return !needle || [c.endpoint_id, c.hostname, c.process, c.process_path, c.peer_ip, c.peer_name, c.peer_host, c.country, String(c.port)].some(function (v) { return String(v || "").toLowerCase().indexOf(needle) >= 0; });
+      if (!needle) return true;
+      var hay = [c.endpoint_id, c.hostname, c.process, c.process_path, c.peer_ip, c.peer_name, c.peer_host, c.country, String(c.port), c.runtime];
+      arrayOf(c.sessions).forEach(function (p) { hay.push(p.key, p.name, p.tool); });
+      return hay.some(function (v) { return String(v || "").toLowerCase().indexOf(needle) >= 0; });
     });
     var by = { volume: function (a, b) { return b.bytes_in + b.bytes_out - a.bytes_in - a.bytes_out; }, recent: function (a, b) { return Date.parse(b.last_seen) - Date.parse(a.last_seen); }, flows: function (a, b) { return b.flows - a.flows; } }[q.get("sort")];
     if (by) rows.sort(by);
@@ -1085,17 +1127,20 @@
       as_of: new Date(w.end).toISOString(), window_start: new Date(w.start).toISOString(), window_end: new Date(w.end).toISOString(),
       retained_from: new Date(w.end - 14 * 86400000).toISOString(), latest_flow: new Date(w.end - 60000).toISOString(),
       new_known: true, profiles_from: new Date(w.end - 60 * 86400000).toISOString(),
-      counts: counts, matching: matching, matching_flows: picked.reduce(function (t, c) { return t + c.flows; }, 0),
-      matching_bytes_in: picked.reduce(function (t, c) { return t + c.bytes_in; }, 0), matching_bytes_out: picked.reduce(function (t, c) { return t + c.bytes_out; }, 0),
+      counts: counts, matching: matching,
+      matching_flows: picked.reduce(function (t, c) { return t + c.flows; }, 0),
+      matching_measured_flows: picked.reduce(function (t, c) { return t + c.measured_flows; }, 0),
+      matching_bytes_in: picked.reduce(function (t, c) { return t + c.bytes_in; }, 0),
+      matching_bytes_out: picked.reduce(function (t, c) { return t + c.bytes_out; }, 0),
       truncated: matching > shown.length, conversations: shown,
-      sessions: Object.keys(totals).map(function (k) { return totals[k]; }), egress_mode: "observe"
+      sessions: Object.keys(totals).map(function (k) { return totals[k]; }), egress_mode: egressMode
     };
   }
 
   function demoTrafficOverview(q) {
     var w = demoTrafficWindow(q);
     var scope = new URLSearchParams({ range: q.get("range") || "1h" });
-    ["endpoint_id", "dst_ip", "port"].forEach(function (k) { if (q.get(k)) scope.set(k, q.get(k)); });
+    TRAFFIC_SCOPE.concat(["measured_only"]).forEach(function (k) { if (q.get(k)) scope.set(k, q.get(k)); });
     var conv = demoTrafficConversations(scope).conversations;
     var stepMin = { 0.25: 0.5, 1: 1, 6: 5, 24: 15, 168: 120, 720: 1440 }[w.hours] || 1;
     var n = Math.round(w.hours * 60 / stepMin) + 1;
@@ -1153,12 +1198,12 @@
         var out = c.direction === "out";
         flows.push({
           id: String(9000 + ci * 10 + i), tenant_id: "corp-default", timestamp: new Date(at).toISOString(), endpoint_id: c.endpoint_id, hostname: c.hostname,
-          layer: /\\/.test(c.process_path) ? "wfp-ale" : "linux-socket-v1", action: i < c.blocked ? "BLOCK" : "PERMIT", direction: "OUTBOUND",
+          layer: /\\/.test(c.process_path) ? "wfp-ale" : "linux-socket-v1", action: i < c.blocked ? "BLOCK" : "PERMIT", direction: out ? "OUTBOUND" : "INBOUND",
           protocol: c.protocol === "UDP" ? 17 : 6, proto_name: c.protocol,
           src_ip: local, src_port: out ? 49152 + ci * 7 + i : c.port, dst_ip: c.peer_ip, dst_port: out ? c.port : 50100 + i,
           process_path: c.process_path, process_name: c.process, domain: c.peer_name, country: c.country,
-          bytes_in: Math.round(c.bytes_in / c.flows), bytes_out: Math.round(c.bytes_out / c.flows), is_anomalous: false,
-          user_identity: /\\/.test(c.process_path) ? "CORP\\analyst" : "www-data", attribution_status: "exact"
+          bytes_in: c.measured_flows ? Math.round(c.bytes_in / c.flows) : 0, bytes_out: c.measured_flows ? Math.round(c.bytes_out / c.flows) : 0, is_anomalous: false,
+          user_identity: demoFlowUser(c), attribution_status: "authoritative"
         });
       }
     });
@@ -1182,20 +1227,36 @@
     var nodes = g.nodes.map(function (n) {
       var s = seg(n.ip), ep = epFor(n.ip);
       var out = Object.assign({}, n, { network_id: s[0], network_label: s[1], address_scope: s[2], estate_member: s[2] === "private" });
-      if (ep) out.endpoint_id = ep.endpoint_id;
+      if (ep) out.endpoint_id = ep.id;
       return out;
     });
-    var procs = { 88: "C:\\Windows\\System32\\lsass.exe", 135: "C:\\Windows\\System32\\svchost.exe", 389: "C:\\Windows\\System32\\lsass.exe",
-      443: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", 445: "System", 5432: "/usr/lib/postgresql/16/bin/postgres" };
+    function edgeProcess(ep, e) {
+      if (e.verdict === "blocked" && e.target === "198.51.100.22") return "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+      var isLinux = !!(ep && (/linux|debian|ubuntu/i.test(ep.os || "") || /^linux-/.test(ep.id || "")));
+      if (isLinux) {
+        if (e.port === 5432) return "/usr/lib/postgresql/16/bin/postgres";
+        if (e.port === 445) return "/usr/sbin/mount.cifs";
+        if (ep && ep.id === "linux-prod-api-02" && e.port === 443) return "/usr/bin/node";
+        if (e.port === 443) return "/usr/bin/curl";
+        return "/usr/bin/curl";
+      }
+      var winProcs = { 88: "C:\\Windows\\System32\\lsass.exe", 135: "C:\\Windows\\System32\\svchost.exe", 389: "C:\\Windows\\System32\\lsass.exe",
+        443: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe", 445: "C:\\Windows\\System32\\svchost.exe" };
+      return winProcs[e.port] || "";
+    }
     /* The hub names edge protocols in upper case (TCP, UDP), as the Protocol filter expects. */
     var edges = g.edges.map(function (e) {
       var proto = String(e.protocol || "").toUpperCase();
-      return Object.assign({}, e, { protocol: proto, measured_flows: e.flow_count, ports: [{ port: e.port, protocol: proto, flow_count: e.flow_count, total_bytes: e.total_bytes, measured_flows: e.flow_count, verdict: e.verdict }] });
+      var ports = arrayOf(e.ports).length
+        ? arrayOf(e.ports).map(function (p) { return Object.assign({}, p, { protocol: String(p.protocol || proto).toUpperCase() }); })
+        : [{ port: e.port, protocol: proto, flow_count: e.flow_count, total_bytes: e.total_bytes, measured_flows: e.flow_count, verdict: e.verdict }];
+      return Object.assign({}, e, { protocol: proto, measured_flows: e.flow_count, ports: ports });
     });
     var conversations = g.edges.map(function (e) {
       var ep = epFor(e.source), external = seg(e.target)[2] === "public";
-      return { source: e.source, target: e.target, endpoint_id: ep ? ep.endpoint_id : "", process: procs[e.port] || "",
-        domain: external ? "cdn.example.invalid" : "", domain_source: external ? "dns" : "", protocol: 6, port: e.port,
+      var domain = e.verdict === "blocked" && e.target === "198.51.100.22" ? "xj829vbnpqlmz019.xyz" : (external ? "cdn.example.invalid" : "");
+      return { source: e.source, target: e.target, endpoint_id: ep ? ep.id : "", process: edgeProcess(ep, e),
+        domain: domain, domain_source: domain ? "dns" : "", protocol: 6, port: e.port,
         action: e.verdict === "blocked" ? "blocked" : "allowed", flow_count: e.flow_count, total_bytes: e.total_bytes,
         first_seen: e.last_seen, last_seen: e.last_seen };
     });
@@ -1478,6 +1539,8 @@
     return { default: demoWindowView(demoFleetWindow(), src, ""), endpoints: eps };
   }
   var DEMO_PKG_NOTES = {
+    "windows-security-baseline": "Checks remote desktop, stored logon credentials, admin accounts and how far the Security log reaches back.",
+    "linux-security-baseline": "Checks SSH, accounts, the firewall and how far the logs reach back.",
     "windows-audit": "Checks BitLocker, Defender, firewall, update age, free disk space, TPM and Secure Boot without changing anything.",
     "windows-cleanup": "Deletes old temp files, crash dumps, error reports and update caches, then compacts the component store.",
     "windows-debloat": "Removes a listed set of bundled extras and stops sponsored apps from installing for new users.",
@@ -1501,7 +1564,7 @@
     }
     var defs = [
       ["windows-security-baseline", "Security baseline", "security", "safe", "daily", []],
-      ["linux-security-baseline", "Security baseline", "security", "safe", "daily", []],
+      ["linux-security-baseline", "Security baseline", "security", "safe", "daily", [], undefined, "linux"],
       ["windows-audit", "Standards check", "maintenance", "safe", "daily", [["min_free_percent", "int", "15", 1, 90, "Free disk below this percent is a failure."], ["max_update_age_days", "int", "14", 1, 120, "Days since the last update before it fails."]]],
       ["windows-cleanup", "Cleanup", "maintenance", "safe", "weekly", [["age_days", "int", "14", 1, 365, "Delete temp files older than this many days."], ["compact_store", "bool", "true", null, null, "Compact the component store after cleaning."]]],
       ["windows-debloat", "Remove bundled apps", "maintenance", "careful", "weekly", [["apps", "list", "Microsoft.BingNews,*CandyCrush*", null, null, "Apps to remove."]]],
@@ -1579,12 +1642,34 @@
         if (base === "/api/v1/maintenance/catalog") { resolve(JSON.parse(JSON.stringify(DEMO_CATALOG))); return; }
         if (base === "/api/v1/maintenance/playbooks") { resolve(demoPlaybooks()); return; }
         if (base === "/api/v1/maintenance/decisions") { resolve(demoDecisions()); return; }
-        /* Host-scoped reads (the asset view) answer for that host only, in
-           the hub's paged shape, so the view's counts and lists agree. */
+        /* Demo alerts answer in the hub's paged envelope shape so total and
+           fleet unacknowledged_total always follow the active filters. */
         var q = new URLSearchParams(path.split("?")[1] || "");
-        if (base === "/api/v1/anomalies" && q.get("endpoint_id")) {
-          var mine = arrayOf(DEMO_CACHE[base]).filter(function (a) { return a.endpoint_id === q.get("endpoint_id") && (!q.get("unacknowledged_only") || !a.acknowledged); });
-          resolve({ alerts: mine, total: mine.length, unacknowledged_total: arrayOf(DEMO_CACHE["/api/v1/anomalies"]).filter(function (a) { return !a.acknowledged; }).length });
+        if (base === "/api/v1/anomalies") {
+          var allAlerts = arrayOf(DEMO_CACHE[base]);
+          var heldMode = q.get("held") || "";
+          var epFilter = q.get("endpoint_id") || "";
+          var assetFilter = q.get("asset_id") || "";
+          var sevFilter = (q.get("severity") || "").toUpperCase();
+          var typeFilter = q.get("type") || "";
+          var searchFilter = (q.get("search") || "").toLowerCase();
+          var unackOnly = q.get("unacknowledged_only") === "true";
+          var assetEp = "";
+          if (assetFilter) {
+            var matchedAsset = arrayOf(DEMO_CACHE["/api/v1/assets"]).filter(function (x) { return x.id === assetFilter; })[0];
+            assetEp = (matchedAsset && matchedAsset.agent_endpoint_id) || "";
+          }
+          var mine = heldMode ? [] : allAlerts.filter(function (a) {
+            if (epFilter && a.endpoint_id !== epFilter) return false;
+            if (assetFilter && (!assetEp || a.endpoint_id !== assetEp)) return false;
+            if (unackOnly && a.acknowledged) return false;
+            if (sevFilter && String(a.severity || "").toUpperCase() !== sevFilter) return false;
+            if (typeFilter && a.anomaly_type !== typeFilter) return false;
+            if (searchFilter && ![a.hostname, a.endpoint_id, a.process_path, a.dst_ip, a.title, a.description, a.anomaly_type].some(function (v) { return String(v || "").toLowerCase().indexOf(searchFilter) >= 0; })) return false;
+            return true;
+          });
+          var unackScope = assetFilter ? mine.filter(function (a) { return !a.acknowledged; }).length : allAlerts.filter(function (a) { return !a.acknowledged; }).length;
+          resolve({ alerts: mine, total: mine.length, unacknowledged_total: unackScope, held_total: 0, hunt_total: 0 });
           return;
         }
         if (base === "/api/v1/traffic/conversations") { resolve(demoTrafficConversations(q)); return; }
@@ -1899,7 +1984,7 @@
     }
     if (base === "/api/v1/enrolment/script") return demoInstaller(body || {});
     if (base === "/api/v1/detection/tuning") {
-      if (body) DEMO_TUNING = body;
+      if (body && method !== "DELETE") DEMO_TUNING = Object.assign({}, DEMO_TUNING || {}, body);
       else DEMO_TUNING = null;
       return demoTuning();
     }
@@ -2549,7 +2634,7 @@
         why: asset.endpoint.update_capability === "deb" ? "Linux agents update with scripts/update-linux-agents.sh"
           : isOutdated ? "Queue upgrade to v" + targetVer : "Already running latest v" + targetVer }));
 
-      menu.appendChild(menuItem("Rescan this host", "i-refresh", "r", function () { rescan(asset); }));
+      menu.appendChild(menuItem("Rescan this host", "i-refresh", "r", function () { rescan(asset); }, { disabled: READ_ONLY }));
 
       menu.appendChild(h("div", { cls: "sep" }));
       menu.appendChild(h("div", { cls: "lbl", text: "Containment" }));
@@ -2560,9 +2645,9 @@
       }
 
       if (asset.meshed) {
-        menu.appendChild(menuItem("Release from peer mesh", "i-unlock", null, function () { setMesh(asset, false); }));
+        menu.appendChild(menuItem("Release from peer mesh", "i-unlock", null, function () { setMesh(asset, false); }, { disabled: READ_ONLY }));
       } else {
-        menu.appendChild(menuItem("Quarantine via peer mesh", "i-lock", null, function () { setMesh(asset, true); }, { danger: true }));
+        menu.appendChild(menuItem("Quarantine via peer mesh", "i-lock", null, function () { setMesh(asset, true); }, { danger: true, disabled: READ_ONLY }));
       }
 
       menu.appendChild(h("div", { cls: "sep" }));
@@ -2576,31 +2661,32 @@
         var elapsedLabel = elapsed ? " \u00b7 " + ago(elapsed) : "";
         menu.appendChild(menuItem(
           "Reattach terminal (" + String(liveShell.program || "shell").split(/[\\/]/).pop() + elapsedLabel + ")",
-          "i-terminal", null, function () { reattachTerminal(liveShell); }));
+          "i-terminal", null, function () { reattachTerminal(liveShell); }, { disabled: READ_ONLY }));
       });
       menu.appendChild(menuItem("Open a terminal\u2026", "i-terminal", null, function () {
         launchTerminalShell(asset);
-      }, { disabled: liveShells.length >= TERM_ENDPOINT_CAP, why: liveShells.length >= TERM_ENDPOINT_CAP ? TERM_ENDPOINT_CAP + " terminals already open on this host" : "Opens a terminal on this machine" }));
+      }, { disabled: READ_ONLY || liveShells.length >= TERM_ENDPOINT_CAP, why: READ_ONLY ? "Read-only access" : liveShells.length >= TERM_ENDPOINT_CAP ? TERM_ENDPOINT_CAP + " terminals already open on this host" : "Opens a terminal on this machine" }));
       liveShells.forEach(function (liveShell) {
         menu.appendChild(menuItem("End terminal (" + String(liveShell.program || "shell").split(/[\\/]/).pop() + ", " + String(liveShell.session_id).slice(0, 6) + ")", "i-close", null, function () {
           terminateTerminalSession(liveShell, asset.name || asset.ip);
-        }, { danger: true }));
+        }, { danger: true, disabled: READ_ONLY }));
       });
       if (screenCapable(asset.endpoint)) {
         menu.appendChild(menuItem("Remote screen\u2026", "i-external", null, function () {
           launchRemoteScreen(asset);
-        }, { why: "Opens the OmniNull screen viewer" }));
+        }, { disabled: READ_ONLY, why: READ_ONLY ? "Read-only access" : "Opens the OmniNull screen viewer" }));
       }
       menu.appendChild(menuItem("Collect Forensics\u2026", "i-search", null, function () {
         launchForensicsSheet(asset);
-      }));
+      }, { disabled: READ_ONLY, why: READ_ONLY ? "Read-only access" : undefined }));
       menu.appendChild(h("div", { cls: "sep" }));
       menu.appendChild(menuItem("Retire…", "i-close", null, function () { openRetireSheet(asset); }, { danger: true, disabled: !IS_ADMIN || READ_ONLY,
         why: "Takes this machine out of the fleet. Its telemetry and history stay" }));
     } else {
       // ----------------- Unassigned / Discovered asset menu
       menu.appendChild(h("div", { cls: "lbl", text: "Unmanaged Asset (" + (asset.ip || asset.name) + ")" }));
-      menu.appendChild(menuItem("Install Ominull agent", "i-download", "d", function () { installAgent(asset); }));
+      menu.appendChild(menuItem("Open full view", "i-external", "\u21b5", function () { openRoute(asset.key); }));
+      menu.appendChild(menuItem("Install Ominull agent", "i-download", "d", function () { installAgent(asset); }, { disabled: READ_ONLY }));
       menu.appendChild(menuItem("Show in topology", "i-topology", "g t", function () {
         state.topoSelected = asset.ip;
         go("topology");
@@ -2609,17 +2695,17 @@
 
       menu.appendChild(h("div", { cls: "sep" }));
       menu.appendChild(h("div", { cls: "lbl", text: "Discovery" }));
-      menu.appendChild(menuItem("Rescan this host", "i-refresh", "r", function () { rescan(asset); }));
+      menu.appendChild(menuItem("Rescan this host", "i-refresh", "r", function () { rescan(asset); }, { disabled: READ_ONLY }));
       menu.appendChild(menuItem("Correct fingerprint\u2026", "i-tag", null, function () { correctFingerprint(asset); },
-        { disabled: !asset.scan, why: "Needs a scan result to correct" }));
+        { disabled: READ_ONLY || !asset.scan, why: READ_ONLY ? "Read-only access" : "Needs a scan result to correct" }));
 
       menu.appendChild(h("div", { cls: "sep" }));
       menu.appendChild(h("div", { cls: "lbl", text: "Containment" }));
       if (asset.meshed) {
-        menu.appendChild(menuItem("Release from peer mesh", "i-unlock", null, function () { setMesh(asset, false); }));
+        menu.appendChild(menuItem("Release from peer mesh", "i-unlock", null, function () { setMesh(asset, false); }, { disabled: READ_ONLY }));
       } else {
         menu.appendChild(menuItem("Quarantine via peer mesh", "i-lock", null, function () { setMesh(asset, true); },
-          { danger: true, disabled: !asset.ip, why: "Needs an IP address" }));
+          { danger: true, disabled: READ_ONLY || !asset.ip, why: READ_ONLY ? "Read-only access" : "Needs an IP address" }));
       }
     }
 
@@ -5013,15 +5099,24 @@
         h("span", { cls: "drawer-kv-label", text: "Attribution Status" }),
         processAttributionBadge(item.attribution_status))
     ];
+    function filterTrafficFromFlow(patch) {
+      closeSheet();
+      if (state.section === "traffic" && !routeEl) {
+        trafficFilterPatch(Object.assign({}, patch, { limit: 0 }));
+        return;
+      }
+      state.trafficFilter = Object.assign({ range: (state.trafficFilter && state.trafficFilter.range) || "24h" }, patch);
+      state.trafficConversations = null;
+      state.trafficOverview = null;
+      state.trafficError = "";
+      go("traffic");
+    }
+
     if (item.executable_sha256) {
       binRows.push(h("div", { cls: "drawer-kv-row" },
         h("span", { cls: "drawer-kv-label", text: "Executable SHA-256" }),
         processHashBadge(item.executable_sha256, function (hsh) {
-          closeSheet();
-          state.section = "traffic";
-          state.trafficFilter = state.trafficFilter || {};
-          state.trafficFilter.hash = hsh;
-          refresh();
+          filterTrafficFromFlow({ hash: hsh });
         })));
     }
     var binGroup = h("div", { cls: "drawer-kv-group" }, binRows);
@@ -5041,11 +5136,7 @@
         cls: "btn btn-primary", type: "button", text: "Filter Fleet by Hash",
         on: {
           click: function () {
-            closeSheet();
-            state.section = "traffic";
-            state.trafficFilter = state.trafficFilter || {};
-            state.trafficFilter.hash = item.executable_sha256;
-            refresh();
+            filterTrafficFromFlow({ hash: item.executable_sha256 });
           }
         }
       }));
@@ -5055,26 +5146,18 @@
         cls: "btn", type: "button", text: "Filter by User (" + item.user_identity + ")",
         on: {
           click: function () {
-            closeSheet();
-            state.section = "traffic";
-            state.trafficFilter = state.trafficFilter || {};
-            state.trafficFilter.user = item.user_identity;
-            refresh();
+            filterTrafficFromFlow({ user: item.user_identity });
           }
         }
       }));
     }
     if (item.process_name || item.process_path) {
-      var procName = item.process_name || (item.process_path ? item.process_path.split("/").pop() : "");
+      var procName = item.process_name || (item.process_path ? item.process_path.split(/[\\/]/).pop() : "");
       actions.push(h("button", {
         cls: "btn", type: "button", text: "Filter by Process (" + procName + ")",
         on: {
           click: function () {
-            closeSheet();
-            state.section = "traffic";
-            state.trafficFilter = state.trafficFilter || {};
-            state.trafficFilter.process = procName;
-            refresh();
+            filterTrafficFromFlow({ process: procName });
           }
         }
       }));
@@ -6471,7 +6554,8 @@
           h("span", { cls: "dim", text: p.reason || "" }),
           stamp(parseTime(p.created_at)),
           h("button", {
-            cls: "mini", type: "button", text: "Release",
+            cls: "mini", type: "button", text: "Release", disabled: READ_ONLY,
+            title: READ_ONLY ? "Read-only access" : undefined,
             on: {
               click: function () {
                 request("/api/v1/mesh/unquarantine", "POST", { target_ip: p.target_ip })
@@ -6495,7 +6579,8 @@
         "Traffic that matches a rule is not reported by the behavioural detectors it names. Threat-list matches, sensitive ports, sweeps and resolver bypass still raise. Remove one to close it; an expired rule matches nothing and is renewed by saving it with a new expiry."),
       card("Threat indicators \u00b7 " + capped(state.iocs.length, IOC_PAGE), iocs, [
         h("button", {
-          cls: "btn", type: "button", text: "Sync feeds",
+          cls: "btn", type: "button", text: "Sync feeds", disabled: READ_ONLY,
+          title: READ_ONLY ? "Read-only access" : undefined,
           on: {
             click: function () {
               request("/api/v1/threatintel/sync", "POST")
@@ -6951,6 +7036,8 @@
             cls: "btn mini",
             type: "button",
             text: "Run",
+            disabled: READ_ONLY,
+            title: READ_ONLY ? "Read-only access" : undefined,
             on: {
               click: function () {
                 openScriptRunSheet(sc);
@@ -6971,6 +7058,8 @@
             cls: "btn mini", "data-danger": "true",
             type: "button",
             text: "Retire",
+            disabled: READ_ONLY,
+            title: READ_ONLY ? "Read-only access" : undefined,
             on: {
               click: function () {
                 retireScriptConfirm(sc);
@@ -6986,6 +7075,8 @@
         cls: "btn btn-primary",
         type: "button",
         text: "New script",
+        disabled: READ_ONLY,
+        title: READ_ONLY ? "Read-only access" : undefined,
         on: {
           click: function () {
             openCreateScriptSheet();
@@ -7020,6 +7111,8 @@
             cls: "btn mini", "data-danger": "true",
             type: "button",
             text: "Cancel",
+            disabled: READ_ONLY,
+            title: READ_ONLY ? "Read-only access" : undefined,
             on: {
               click: function () {
                 cancelScriptScheduleConfirm(sched.id);
@@ -8163,6 +8256,8 @@
       cls: "btn btn-primary",
       type: "button",
       text: "Collect Forensics\u2026",
+      disabled: READ_ONLY,
+      title: READ_ONLY ? "Read-only access" : undefined,
       on: { click: openLaunchForensicsPicker }
     });
 
@@ -8187,12 +8282,12 @@
         h("span", {}, h("b", { text: String(snap.epss_count || 0) }), " EPSS Scores"),
         h("span", { cls: "dim-3" }, "Activated " + (snap.activated_at ? new Date(snap.activated_at).toLocaleDateString() : "recently")),
         h("span", { cls: "fill" }),
-        h("button", { cls: "btn mini", type: "button", text: "Sync Feeds…", on: { click: openSyncFeedModal } })
+        h("button", { cls: "btn mini", type: "button", text: "Sync Feeds…", disabled: READ_ONLY, title: READ_ONLY ? "Read-only access" : undefined, on: { click: openSyncFeedModal } })
       ] : [
         chip("warn", "No Active Feed Snapshot"),
         h("span", { cls: "dim-3", text: "Vulnerability correlation requires active NVD 2.0 / CISA KEV feeds." }),
         h("span", { cls: "fill" }),
-        h("button", { cls: "btn mini btn-primary", type: "button", text: "Sync Feeds…", on: { click: openSyncFeedModal } })
+        h("button", { cls: "btn mini btn-primary", type: "button", text: "Sync Feeds…", disabled: READ_ONLY, title: READ_ONLY ? "Read-only access" : undefined, on: { click: openSyncFeedModal } })
       ]
     );
 
@@ -10555,7 +10650,7 @@
         alerts.map(function (a) { return alertCardNode(a, true); }),
         h("div", {}, h("button", {cls: "btn", type: "button", text: "View host alerts", on: {click: function () { state.alertsFilter = {page:1, limit:50, endpoint_id:ep ? ep.id : "", asset_id:ep ? "" : asset.assetId, unacknowledged_only:true}; go("alerts"); }}}))), null, true);
     flowCard.appendChild(h("div", { cls: "card-body uf uf-wrap uf-g3" },
-      h("button", {cls: "btn", type: "button", text: "View host traffic", on: {click: function () { state.trafficFilter = ep ? {range:"24h", endpoint_id:ep.id} : {range:"24h", src_ip:asset.ip}; go("traffic"); }}}),
+      h("button", {cls: "btn", type: "button", text: "View host traffic", on: {click: function () { state.trafficFilter = ep ? {range:"24h", endpoint_id:ep.id} : {range:"24h", src_ip:asset.ip}; state.trafficConversations = null; state.trafficOverview = null; state.trafficError = ""; go("traffic"); }}}),
       h("span", {cls: "dim-2 u-t2", role: "status", text: hostScope.flowsError ? "Recent flows unavailable: " + hostScope.flowsError : hostScope.flowsLoading ? "Loading host flows…" : "Latest 25 source flows in 24 hours · " + scopeTotal(hostScope.flows, "flows") + " matching"})));
 
     /* The asset view in tabs, by what the owner came to do. Each tab is a
@@ -11227,9 +11322,13 @@
       }
       if (state.query) sub += " \u00b7 \u201c" + state.query + "\u201d";
     } else if (state.section === "alerts") {
+      var af = state.alertsFilter || {};
+      var filtered = !!(af.endpoint_id || af.asset_id || af.severity || af.type || af.search || af.held || af.hunt);
       var unack = state.unackAlertsTotal !== undefined ? state.unackAlertsTotal : state.anomalies.filter(function (a) { return !a.acknowledged; }).length;
       var total = state.alertsData ? state.alertsData.total : state.anomalies.length;
-      sub = "/ " + total + " total \u00b7 " + unack + " open";
+      sub = filtered
+        ? "/ " + total + " matching \u00b7 " + unack + " open in fleet"
+        : "/ " + total + " total \u00b7 " + unack + " open";
     } else if (state.section === "topology") {
       sub = "/ " + state.topoWindow + " window";
     } else if (state.demo) {
@@ -11565,6 +11664,7 @@
           state.huntAlertsTotal = Number(d.hunt_total) || 0;
         } else {
           var page = arrayOf(d);
+          state.alertsData = null;
           state.anomalies = page;
           state.unackAlertsTotal = page.filter(function (a) { return !a.acknowledged; }).length;
         }
