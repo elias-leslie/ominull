@@ -19,16 +19,16 @@
   "name": "windows-privacy",
   "risk": "safe"
  },
- "3180d979a1293dc1c385265066f74ae045d916ec9863704eb2f9ec94bfe89fc8": {
-  "name": "linux-security-baseline",
-  "risk": "safe"
- },
  "31a7dbf97414c8b2ccdbc2570f7523b0c09d4f3f5ce96f6285fe3b23f61e92df": {
   "name": "windows-performance",
   "risk": "safe"
  },
  "34bd3f2f6cef8b2c4611a4a7c0f4492253fb7d615bed27a4c06296bddaf872bd": {
   "name": "windows-updates",
+  "risk": "safe"
+ },
+ "3b8d73819fc246bbeef380affa68a29a6b51eb3020c559fadb0e6a38051bf969": {
+  "name": "linux-security-baseline",
   "risk": "safe"
  },
  "3fdbb1cbcbb54b200e3a1dea4a2a5a4547c01dad659bf695c23f7fa8fae71f41": {

@@ -262,7 +262,9 @@ func TestHostRunRecordsAsOrdinaryRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	out := `{"v":1,"state":"drift","reboot":false,"changed":[],"detail":{"mode":"audit","controls":[` +
-		`{"id":"ssh.password_auth_off","expected":"no","actual":"yes","state":"fail","risk":"safe"}]}}`
+		`{"id":"ssh.password_auth_off","expected":"no","actual":"yes","state":"fail"},` +
+		`{"id":"ssh.trusted_networks","actual":"only private addresses","state":"pass"},` +
+		`{"id":"backups.read_only_recent","actual":"ext4 root on thick LVM","state":"na"}]}}`
 	post := func(ep, pkg, sum, mode string) *httptest.ResponseRecorder {
 		raw, _ := json.Marshal(map[string]any{"endpoint_id": ep, "package": pkg, "sha256": sum, "mode": mode, "stdout": out})
 		return postAdmin(srv, "/api/v1/maintenance/host-run", string(raw))
@@ -284,8 +286,16 @@ func TestHostRunRecordsAsOrdinaryRun(t *testing.T) {
 	if w := post("linux-box", "linux-security-baseline", sv.DigestSHA256, "audit"); w.Code != http.StatusOK {
 		t.Fatalf("record: %d %s", w.Code, w.Body.String())
 	}
-	if r := resultOn(t, postureControl(t, postureOf(t, srv, ""), "ssh.password_auth_off"), "linux-box"); r.State != posture.Fail || r.Actual != "yes" {
+	v := postureOf(t, srv, "?endpoint_id=linux-box")
+	if r := resultOn(t, postureControl(t, v, "ssh.password_auth_off"), "linux-box"); r.State != posture.Fail || r.Actual != "yes" {
 		t.Fatalf("the run reads back: %+v", r)
+	}
+	if r := resultOn(t, postureControl(t, v, "ssh.trusted_networks"), "linux-box"); r.State != posture.Pass {
+		t.Fatalf("SSH listener: %+v", r)
+	}
+	snapshots := postureControl(t, v, "ir.recent_snapshots")
+	if r := resultOn(t, snapshots, "linux-box"); r.State != posture.NA || r.Actual != "ext4 root on thick LVM" || snapshots.Score.NA != 1 || snapshots.Score.Percent != nil {
+		t.Fatalf("snapshot coverage should be visible but unscored: %+v", snapshots)
 	}
 	jobs, err := srv.responseStore.ScriptJobs("default", "linux-box", sc.ID, 5)
 	if err != nil || len(jobs) != 1 || jobs[0].State != response.StateSucceeded || jobs[0].AuthorizationGrantID != "" || !strings.HasPrefix(jobs[0].RequestedBy, "root access") {

@@ -71,16 +71,25 @@ check_ssh() {
 		control ssh.protocol_1_off "$expected_v" "OpenSSH $maj.$min" "$st"
 	fi
 
-	cfg=$("$sshd_bin" -T 2>/dev/null) || cfg=""
+	# Socket activation can leave /run/sshd absent until the first login.
+	# For that diagnostic only, -G reads the effective settings without
+	# requiring the runtime directory. Never create it or start the service.
+	if ! cfg=$("$sshd_bin" -T 2>&1); then
+		if printf '%s\n' "$cfg" | tr -d '\r' | grep -Fxq 'Missing privilege separation directory: /run/sshd'; then
+			cfg=$("$sshd_bin" -G 2>/dev/null) || cfg=""
+		else
+			cfg=""
+		fi
+	fi
 	if [ -z "$cfg" ]; then
-		control ssh.password_auth_off "$expected_p" "check failed: sshd -T gave no settings" fail
-		control ssh.trusted_networks "$expected_n" "check failed: sshd -T gave no settings" fail
+		control ssh.password_auth_off "$expected_p" "check failed: sshd gave no settings" fail
+		control ssh.trusted_networks "$expected_n" "check failed: sshd gave no settings" fail
 		return
 	fi
 	pw=$(printf '%s\n' "$cfg" | awk '$1 == "passwordauthentication" { print $2; exit }')
 	kbd=$(printf '%s\n' "$cfg" | awk '$1 == "kbdinteractiveauthentication" || $1 == "challengeresponseauthentication" { print $2; exit }')
 	if [ "$pw" = no ] && [ "$kbd" = no ]; then st=pass; else st=fail; fi
-	# sshd -T shows the settings outside any Match block; a Match block can turn password login back on.
+	# Both dumps show the settings outside any Match block; a Match block can turn password login back on.
 	matched=$(find /etc/ssh/sshd_config /etc/ssh/sshd_config.d -maxdepth 1 -type f 2>/dev/null | xargs -r awk '
 		tolower($1) == "match" { inside = 1; next }
 		inside && (tolower($1) == "passwordauthentication" || tolower($1) == "kbdinteractiveauthentication" || tolower($1) == "challengeresponseauthentication") && tolower($2) == "yes" { n++ }
@@ -95,7 +104,11 @@ check_ssh() {
 	esac
 	control ssh.password_auth_off "$expected_p" "$actual_p" "$st"
 
-	ports=$(printf '%s\n' "$cfg" | awk '$1 == "port" { print $2 }')
+	ports=$(printf '%s\n' "$cfg" | awk '$1 == "port" && $2 ~ /^[0-9]+$/ { print $2 }')
+	if [ -z "$ports" ]; then
+		control ssh.trusted_networks "$expected_n" "check failed: sshd gave no ports" fail
+		return
+	fi
 	listening=$(ss -H -tln 2>/dev/null) || {
 		control ssh.trusted_networks "$expected_n" "check failed: ss did not answer" fail
 		return
@@ -174,38 +187,62 @@ check_journal() {
 	control logs.journal_retention "$expected" "reaches back $days days" "$st"
 }
 
+# Only classify the LV mounted at /. Thin guest disks and their snapshots
+# say nothing about the host. A failed or ambiguous lookup proves nothing.
+thick_ext4_root() {
+	root=$(printf '%s\n' "$1" | awk '$1 == "ext4" && $2 == "/" { print $3 }')
+	case "$root" in /dev/*) ;; *) return 1 ;; esac
+	volumes=$(lvs --readonly --noheadings -o lv_path,lv_dm_path,segtype 2>/dev/null) || return 1
+	printf '%s\n' "$volumes" | awk -v root="$root" '
+		$1 == root || $2 == root {
+			seen = 1
+			if ($3 != "linear" && $3 != "striped") other = 1
+		}
+		END { exit (!seen || other) }'
+}
+
 check_backups() {
 	expected="a read-only snapshot under $BACKUP_MAX days old"
 	virt=$(systemd-detect-virt 2>/dev/null || true)
 	case "$virt" in
 	"" | none) ;;
 	*)
-		control backups.read_only_recent "$expected" "a guest ($virt): its host holds its backups, out of sight from here" na
+		control backups.read_only_recent "$expected" "a guest ($virt) cannot verify snapshots held by its host" na
 		return
 		;;
 	esac
 	newest=0
 	found=0
-	for mnt in $(findmnt -n -t btrfs -o TARGET 2>/dev/null); do
+	mounts=$(findmnt -rn -o FSTYPE,TARGET,SOURCE 2>/dev/null) || mounts=""
+	for mnt in $(printf '%s\n' "$mounts" | awk '$1 == "btrfs" { print $2 }'); do
 		found=1
 		stamp=$(btrfs subvolume list -r -s "$mnt" 2>/dev/null | sed -n 's/.* otime \([0-9-]* [0-9:]*\) .*/\1/p' | sort | tail -n 1)
 		[ -n "$stamp" ] || continue
 		sec=$(date -d "$stamp" +%s 2>/dev/null) || continue
 		[ "$sec" -gt "$newest" ] && newest=$sec
 	done
+	# Include filesystems so an empty ZFS dataset still requires a snapshot.
+	zfs_error=0
+	datasets=""
 	if command -v zfs >/dev/null 2>&1; then
-		sec=$(zfs list -Hp -t snapshot -o creation -s creation 2>/dev/null | tail -n 1)
-		case "$sec" in
-		"" | *[!0-9]*) ;;
-		*)
+		if ! datasets=$(zfs list -Hp -t filesystem,snapshot -o type,creation -s creation 2>/dev/null); then
+			zfs_error=1
+		elif [ -n "$datasets" ]; then
 			found=1
+			sec=$(printf '%s\n' "$datasets" | awk '$1 == "snapshot" && $2 ~ /^[0-9]+$/ { last=$2 } END { print last+0 }')
 			[ "$sec" -gt "$newest" ] && newest=$sec
-			;;
-		esac
+		fi
+	fi
+	if [ -z "$datasets" ] && printf '%s\n' "$mounts" | grep -q '^zfs '; then
+		zfs_error=1
 	fi
 	if [ "$newest" -eq 0 ]; then
-		if [ "$found" -eq 1 ]; then
+		if [ -z "$mounts" ] || [ "$zfs_error" -eq 1 ]; then
+			control backups.read_only_recent "$expected" "check failed: could not list mounts or ZFS datasets" fail
+		elif [ "$found" -eq 1 ]; then
 			control backups.read_only_recent "$expected" "no read-only snapshots on this machine" fail
+		elif thick_ext4_root "$mounts"; then
+			control backups.read_only_recent "$expected" "ext4 root on thick LVM. This check only reads Btrfs and ZFS snapshots" na
 		else
 			control backups.read_only_recent "$expected" "no btrfs or ZFS here, so no snapshots to read" fail
 		fi

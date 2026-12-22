@@ -191,23 +191,75 @@ o=$(mm enforce OMINULL_PARAM_HOURS=25) && rc=0 || rc=$?; check "mm: hours out of
 sb="$tmp/sb"; mkdir -p "$sb/bin" "$sb/journal"; touch "$sb/journal/x"
 relocate "$pkgdir/security-baseline.sh" "$sb/pkg.sh" "$sb/bin" -e "s|/etc/passwd|$sb/passwd|g" -e "s|/etc/shadow|$sb/shadow|g" -e "s|/var/log/journal|$sb/journal|g" -e "s|/etc/ssh/|$sb/ssh/|g"
 mkdir -p "$sb/ssh/sshd_config.d"; echo "Port 22" >"$sb/ssh/sshd_config"
-printf '#!/bin/sh\ncase "$1" in -V) echo "OpenSSH_${SB_VER:-9.6}p1 Ubuntu" >&2 ;; -T) printf "port 22\\npasswordauthentication %%s\\nkbdinteractiveauthentication no\\n" "${SB_PW:-no}" ;; esac\n' >"$sb/bin/sshd"
+cat >"$sb/bin/sshd" <<'SH'
+#!/bin/sh
+case "$1" in
+-V) echo "OpenSSH_${SB_VER:-9.6}p1 Ubuntu" >&2; exit 0 ;;
+-T) if [ -n "${SB_SSH_ERROR:-}" ]; then printf '%s\r\n' "$SB_SSH_ERROR" >&2; exit 255; fi ;;
+-G) [ -z "${SB_NO_G:-}" ] || exit 1 ;;
+*) exit 1 ;;
+esac
+[ -z "${SB_NO_PORT:-}" ] && printf 'port %s\n' "${SB_PORT:-22}"
+printf 'passwordauthentication %s\nkbdinteractiveauthentication no\n' "${SB_PW:-no}"
+SH
 printf '#!/bin/sh\necho "LISTEN 0 128 ${SB_LISTEN:-10.0.0.5:22} 0.0.0.0:*"\n' >"$sb/bin/ss"
 printf '#!/bin/sh\n[ -z "${SB_NOIP:-}" ] || exit 1\necho "1: lo inet 8.8.8.8/32 scope global"\n' >"$sb/bin/ip"
-printf '#!/bin/sh\necho "$(( $(/usr/bin/date +%%s) - ${SB_JOURNAL:-40} * 86400 )).000 host unit: line"\n' >"$sb/bin/journalctl"
+cat >"$sb/bin/date" <<'SH'
+#!/bin/sh
+case "$1" in
+-d) exec /usr/bin/date "$@" ;;
+*) exec /usr/bin/date -d '2025-01-15 12:00:00' "$@" ;;
+esac
+SH
+printf '#!/bin/sh\necho "$(( $(date +%%s) - ${SB_JOURNAL:-40} * 86400 )).000 host unit: line"\n' >"$sb/bin/journalctl"
 printf '#!/bin/sh\necho "${SB_VIRT:-none}"\n' >"$sb/bin/systemd-detect-virt"
-printf '#!/bin/sh\necho /\n' >"$sb/bin/findmnt"
-printf '#!/bin/sh\n[ -n "${SB_NOSNAP:-}" ] || echo "ID 5 gen 9 cgen 9 top level 5 otime $(/usr/bin/date "+%%F %%T") path snap"\n' >"$sb/bin/btrfs"
+cat >"$sb/bin/findmnt" <<'SH'
+#!/bin/sh
+[ "$*" = "-rn -o FSTYPE,TARGET,SOURCE" ] || exit 1
+echo "${SB_MOUNTS:-btrfs / /dev/sda1}"
+exit "${SB_MOUNT_RC:-0}"
+SH
+cat >"$sb/bin/lvs" <<'SH'
+#!/bin/sh
+[ "$*" = "--readonly --noheadings -o lv_path,lv_dm_path,segtype" ] || exit 1
+echo "  /dev/vg/data /dev/mapper/vg-data linear"
+echo "  /dev/vg/root /dev/mapper/vg-root ${SB_SEGMENT:-linear}"
+echo "  /dev/vg/guest /dev/mapper/vg-guest thin"
+exit "${SB_LVS_RC:-0}"
+SH
+cat >"$sb/bin/zfs" <<'SH'
+#!/bin/sh
+[ "$*" = "list -Hp -t filesystem,snapshot -o type,creation -s creation" ] || exit 1
+case "${SB_ZFS:-}" in
+error) exit 1 ;;
+empty) echo "filesystem 100" ;;
+recent) printf 'snapshot %s\nfilesystem %s\n' "$(( $(date +%s) - 2 * 86400 ))" "$(date +%s)" ;;
+old) printf 'snapshot %s\nfilesystem %s\n' "$(( $(date +%s) - 7 * 86400 ))" "$(date +%s)" ;;
+esac
+SH
+printf '#!/bin/sh\n[ -n "${SB_NOSNAP:-}" ] || echo "ID 5 gen 9 cgen 9 top level 5 otime $(date "+%%F %%T") path snap"\n' >"$sb/bin/btrfs"
 chmod +x "$sb"/bin/*
 printf 'root:x:0:0::/root:/bin/sh\nme:x:1000:1000::/home/me:/bin/sh\n' >"$sb/passwd"
 printf 'root:!:1::::::\nme:$6$x:1::::::\n' >"$sb/shadow"
-sb_run() { env "$@" sh "$sb/pkg.sh" 2>/dev/null; }
+sb_run() { env -i "$@" sh "$sb/pkg.sh"; }
 sb_state() { python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(next((c["state"] for c in d["detail"]["controls"] if c["id"]==sys.argv[2]),"missing"))' "$1" "$2"; }
 out=$(sb_run A=1)
 check "sb: a clean machine is ok" 'echo "$out" | grep -q "^{\"v\":1,\"state\":\"ok\""'
 for c in ssh.protocol_1_off ssh.password_auth_off ssh.trusted_networks accounts.least_privilege logs.journal_retention backups.read_only_recent; do
 	check "sb: $c passes" '[ "$(sb_state "$out" '"$c"')" = pass ]'
 done
+idle="Missing privilege separation directory: /run/sshd"
+out=$(sb_run SB_SSH_ERROR="$idle")
+check "sb: idle socket SSH still reports password settings" '[ "$(sb_state "$out" ssh.password_auth_off)" = pass ]'
+check "sb: idle socket SSH still checks the listener" '[ "$(sb_state "$out" ssh.trusted_networks)" = pass ]'
+out=$(sb_run SB_SSH_ERROR="$idle" SB_PW=yes SB_PORT=2222 SB_LISTEN=203.0.113.2:2222)
+check "sb: idle SSH with passwords and a public nondefault port still drifts" '[ "$(sb_state "$out" ssh.password_auth_off)" = fail ] && [ "$(sb_state "$out" ssh.trusted_networks)" = fail ] && echo "$out" | grep -q "reachable on public address"'
+out=$(sb_run SB_SSH_ERROR="$idle" SB_NO_G=1)
+check "sb: unreadable socket SSH settings still fail" '[ "$(sb_state "$out" ssh.password_auth_off)" = fail ] && [ "$(sb_state "$out" ssh.trusted_networks)" = fail ]'
+out=$(sb_run SB_SSH_ERROR="Bad configuration option")
+check "sb: other SSH errors cannot use fallback settings" '[ "$(sb_state "$out" ssh.password_auth_off)" = fail ] && [ "$(sb_state "$out" ssh.trusted_networks)" = fail ]'
+out=$(sb_run SB_SSH_ERROR="$idle" SB_NO_PORT=1)
+check "sb: missing SSH port data is a failed check" '[ "$(sb_state "$out" ssh.trusted_networks)" = fail ]'
 out=$(sb_run SB_PW=yes)
 check "sb: password login fails and drifts" '[ "$(sb_state "$out" ssh.password_auth_off)" = fail ] && echo "$out" | grep -q "\"state\":\"drift\""'
 printf 'Match User deploy\n\tPasswordAuthentication yes\n' >"$sb/ssh/sshd_config.d/x.conf"; out=$(sb_run A=1); rm "$sb/ssh/sshd_config.d/x.conf"
@@ -232,6 +284,25 @@ out=$(sb_run SB_VIRT=lxc)
 check "sb: a guest does not answer for its backups" '[ "$(sb_state "$out" backups.read_only_recent)" = na ]'
 out=$(sb_run SB_NOSNAP=1)
 check "sb: no read-only snapshot fails" '[ "$(sb_state "$out" backups.read_only_recent)" = fail ]'
+ext4="ext4 / /dev/mapper/vg-root"
+out=$(sb_run SB_MOUNTS="$ext4")
+check "sb: ext4 on thick LVM is outside the snapshot check" '[ "$(sb_state "$out" backups.read_only_recent)" = na ] && echo "$out" | grep -q "thick LVM" && [ "$(echo "$out" | field "d[\"state\"]")" = ok ]'
+out=$(sb_run SB_MOUNTS="ext4 / /dev/vg/root" SB_SEGMENT=striped)
+check "sb: a thick root can use its logical volume path" '[ "$(sb_state "$out" backups.read_only_recent)" = na ]'
+out=$(sb_run SB_MOUNTS="ext4 / /dev/sda1")
+check "sb: unrelated thick volumes do not exempt a plain root" '[ "$(sb_state "$out" backups.read_only_recent)" = fail ]'
+for setting in SB_SEGMENT=thin SB_SEGMENT=unknown SB_LVS_RC=1 SB_MOUNT_RC=1 SB_ZFS=error SB_ZFS=empty SB_ZFS=old; do
+	out=$(sb_run SB_MOUNTS="$ext4" "$setting")
+	check "sb: $setting still fails on ext4" '[ "$(sb_state "$out" backups.read_only_recent)" = fail ]'
+done
+out=$(sb_run SB_MOUNTS="$ext4" SB_ZFS=recent)
+check "sb: a ZFS snapshot still counts on a thick host" '[ "$(sb_state "$out" backups.read_only_recent)" = pass ] && echo "$out" | grep -q "newest is 2 days old"'
+out=$(sb_run SB_MOUNTS="$ext4" SB_ZFS=recent OMINULL_PARAM_BACKUP_MAX_AGE_DAYS=2)
+check "sb: the configured age limit still applies" '[ "$(sb_state "$out" backups.read_only_recent)" = fail ]'
+out=$(sb_run SB_MOUNTS="$ext4"$'\nzfs /backups pool/backups')
+check "sb: a ZFS mount with no reported datasets cannot be ignored" '[ "$(sb_state "$out" backups.read_only_recent)" = fail ]'
+out=$(sb_run SB_MOUNTS="$ext4"$'\nbtrfs /backups /dev/sdb1' SB_NOSNAP=1)
+check "sb: a btrfs mount with no snapshots still fails on a thick host" '[ "$(sb_state "$out" backups.read_only_recent)" = fail ]'
 cp "$sb/passwd" "$sb/passwd.ok"; echo 'toor:x:0:0::/root:/bin/sh' >>"$sb/passwd"; out=$(sb_run A=1); cp "$sb/passwd.ok" "$sb/passwd"
 check "sb: a second user id 0 fails" '[ "$(sb_state "$out" accounts.least_privilege)" = fail ] && echo "$out" | grep -q toor'
 cp "$sb/shadow" "$sb/shadow.ok"; echo 'nopw::1::::::' >>"$sb/shadow"; out=$(sb_run A=1); cp "$sb/shadow.ok" "$sb/shadow"
