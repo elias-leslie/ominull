@@ -2564,9 +2564,15 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			} else {
 				resp, err = s.ingestTelemetry(r, tenantID, batch)
 			}
-			s.batches.finish(batch.EndpointID, batch.BatchID, err == nil)
-			if err == nil {
+			stored := err == nil || errors.Is(err, errTelemetryReplyAfterStore)
+			s.batches.finish(batch.EndpointID, batch.BatchID, stored)
+			if stored {
 				s.store.RecordUpload(batch.EndpointID, wireBytes, int64(len(bodyBytes)), gzipped, replay)
+				if err != nil {
+					log.Printf("[-] telemetry reply for %s: %v", batch.EndpointID, err)
+					writeJSONError(w, http.StatusInternalServerError, errTelemetryReplyAfterStore.Error())
+					return
+				}
 			}
 			if err != nil {
 				log.Printf("[-] telemetry ingestion failed for %s: %v", batch.EndpointID, err)

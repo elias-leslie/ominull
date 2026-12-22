@@ -17,6 +17,7 @@ import (
 
 var errRetiredEndpoint = errors.New("endpoint is retired")
 var errInvalidTelemetryAddress = errors.New("invalid telemetry address")
+var errTelemetryReplyAfterStore = errors.New("telemetry was stored but the control reply is unavailable")
 
 // ingestTelemetry is the hub's single authenticated telemetry seam. It keeps
 // request decoding in the HTTP handler and owns the ordered work after that:
@@ -150,7 +151,9 @@ func (s *Server) ingestTelemetry(r *http.Request, tenantID string, batch Telemet
 
 	resp, err := s.telemetryControlResponse(r, tenantID, batch.EndpointID, batch.DriverVersion, batch.UpdateCapability)
 	if err != nil {
-		return nil, err
+		// The event and communication rows already committed. A retry must
+		// not add the same bytes to those totals again.
+		return nil, fmt.Errorf("%w: %w", errTelemetryReplyAfterStore, err)
 	}
 	// Agents compress their next batches only once they have read this.
 	resp["accept_encoding"] = "gzip"

@@ -151,6 +151,59 @@ func TestTelemetryReplayStoresEventsOnly(t *testing.T) {
 	}
 }
 
+func withBatchID(b []byte, id string) []byte {
+	return bytes.Replace(b, []byte(`{"type":"telemetry",`), []byte(`{"type":"telemetry","batch_id":"`+id+`",`), 1)
+}
+
+func TestTelemetryReplayFollowsCommitNotReply(t *testing.T) {
+	t.Parallel()
+	s, db := setupTestServer(t)
+	defer db.Close()
+	at := time.Now().UTC().Add(-time.Second)
+	body := withBatchID(uploadBatch("reply-endpoint", 0, at, 9000), "reply-1")
+
+	// A failed transaction must not be counted or remembered as delivered.
+	if _, err := db.DB().Exec(`CREATE TRIGGER reject_profile BEFORE INSERT ON comm_profiles
+		BEGIN SELECT RAISE(ABORT, 'fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if w := postUpload(s, body, nil); w.Code != 500 || !strings.Contains(w.Body.String(), "not accepted") {
+		t.Fatalf("write failure: %d %s", w.Code, w.Body.String())
+	}
+	if uploads, err := db.UploadsSince(""); err != nil || len(uploads) != 0 {
+		t.Fatalf("counted a failed upload: %+v %v", uploads, err)
+	}
+	if _, err := db.DB().Exec("DROP TRIGGER reject_profile"); err != nil {
+		t.Fatal(err)
+	}
+
+	// The same ID can now commit. Only the subsequent control read fails.
+	if _, err := db.DB().Exec("ALTER TABLE quarantined_peers RENAME TO unavailable_peers"); err != nil {
+		t.Fatal(err)
+	}
+	if w := postUpload(s, body, nil); w.Code != 500 || !strings.Contains(w.Body.String(), "telemetry was stored") {
+		t.Fatalf("reply failure: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := db.DB().Exec("ALTER TABLE unavailable_peers RENAME TO quarantined_peers"); err != nil {
+		t.Fatal(err)
+	}
+	if events, err := db.ListEvents("default", 10); err != nil || len(events) != 1 {
+		t.Fatalf("stored %d events before replay, want 1: %v", len(events), err)
+	}
+	w := postUpload(s, body, map[string]string{telemetryReplayHeader: "1"})
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"duplicate":true`) {
+		t.Fatalf("replay after reply failure: %d %s", w.Code, w.Body.String())
+	}
+	var count, bytesOut int
+	err := db.DB().QueryRow("SELECT SUM(event_count), SUM(total_bytes_out) FROM comm_profiles").Scan(&count, &bytesOut)
+	if err != nil || count != 1 || bytesOut != 10 {
+		t.Fatalf("after replay: %d events, %d bytes, want 1 and 10: %v", count, bytesOut, err)
+	}
+	if uploads, err := db.UploadsSince(""); err != nil || len(uploads) != 1 || uploads[0].Batches != 1 || uploads[0].ReplayedBatches != 0 {
+		t.Fatalf("expected only the committed upload: %+v %v", uploads, err)
+	}
+}
+
 // A batch replayed after its reply was lost is stored once; one replayed
 // while its first send is still being written is turned back to be kept.
 func TestTelemetryReplayOfStoredBatchIsNotStoredTwice(t *testing.T) {
@@ -158,10 +211,7 @@ func TestTelemetryReplayOfStoredBatchIsNotStoredTwice(t *testing.T) {
 	s, db := setupTestServer(t)
 	defer db.Close()
 	at := time.Now().UTC().Add(-time.Second)
-	withID := func(b []byte, id string) []byte {
-		return bytes.Replace(b, []byte(`{"type":"telemetry",`), []byte(`{"type":"telemetry","batch_id":"`+id+`",`), 1)
-	}
-	first := withID(uploadBatch("dedup-endpoint", 0, at, 9000), "a1b2-1")
+	first := withBatchID(uploadBatch("dedup-endpoint", 0, at, 9000), "a1b2-1")
 	if w := postUpload(s, first, nil); w.Code != 200 {
 		t.Fatalf("live batch: %d %s", w.Code, w.Body.String())
 	}
@@ -176,12 +226,12 @@ func TestTelemetryReplayOfStoredBatchIsNotStoredTwice(t *testing.T) {
 	if st := s.batches.begin("dedup-endpoint", "a1b2-2"); st != batchNew {
 		t.Fatalf("new id = %v", st)
 	}
-	w = postUpload(s, withID(uploadBatch("dedup-endpoint", 0, at, 9001), "a1b2-2"), map[string]string{telemetryReplayHeader: "1"})
+	w = postUpload(s, withBatchID(uploadBatch("dedup-endpoint", 0, at, 9001), "a1b2-2"), map[string]string{telemetryReplayHeader: "1"})
 	if w.Code != 503 {
 		t.Errorf("replay while the first send is in flight = %d, want 503", w.Code)
 	}
 	s.batches.finish("dedup-endpoint", "a1b2-2", false)
-	w = postUpload(s, withID(uploadBatch("dedup-endpoint", 0, at, 9001), "a1b2-2"), map[string]string{telemetryReplayHeader: "1"})
+	w = postUpload(s, withBatchID(uploadBatch("dedup-endpoint", 0, at, 9001), "a1b2-2"), map[string]string{telemetryReplayHeader: "1"})
 	if w.Code != 200 || strings.Contains(w.Body.String(), "duplicate") {
 		t.Errorf("replay after a failed first send = %d %s", w.Code, w.Body.String())
 	}
