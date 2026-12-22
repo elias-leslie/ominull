@@ -9,4 +9,5 @@ done
 node --test "$ROOT_DIR"/hub/pkg/server/web_tests/*.test.cjs
 node --test "$ROOT_DIR"/web-build/*.test.cjs
 
+python3 "$ROOT_DIR/scripts/export-demo.py"
 node "$ROOT_DIR/scripts/check-console-browser.cjs"

@@ -1,5 +1,5 @@
 /* Run only against the sanitized fixture. Local Chrome stays in ST's managed
- * headless profile; GitHub CI uses an isolated Playwright browser. */
+ * headless profile by default. CI and explicit browser selections use Playwright. */
 const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process');
 const root=path.resolve(__dirname,'..');
 const execFile=require('node:util').promisify(cp.execFile);
@@ -10,12 +10,35 @@ async function st(args){if(args[0]==='browser'&&!process.env.ST_BROWSER_TARGET)a
 const suite=fs.readFileSync(path.join(root,'hub/pkg/server/web_tests/console-browser.js'),'utf8');
 const performanceSuite=fs.readFileSync(path.join(root,'hub/pkg/server/web_tests/console-performance.js'),'utf8');
 const url='http://127.0.0.1:18764/?demo=true#/assets';
+// Exercise the same standalone file a reviewer opens after a fresh checkout.
+// A URL flag must never turn the static copy into a connected client.
+async function checkOfflineDemo(browser) {
+ const {pathToFileURL}=require('node:url');
+ const demo=await browser.newPage({offline:true});
+ const requests=[];
+ const errors=[];
+ demo.on('request',request=>{if(/^https?:/.test(request.url()))requests.push(request.resourceType());});
+ demo.on('pageerror',error=>errors.push(error.message));
+ try {
+  const file=pathToFileURL(path.join(root,'build/demo/index.html'));
+  file.search='?demo=false';
+  await demo.goto(file.href);
+  await demo.locator('#view button').filter({hasText:'Log cleanup'}).first().click();
+  await demo.getByText('unknown-uploads', {exact:false}).first().waitFor({state:'visible'});
+  await demo.locator('button[data-section="response"]').click();
+  await demo.locator('#view .attn').first().waitFor({state:'visible'});
+  if(await demo.locator('#view a[href^="/"]').count())throw Error('Offline demo links to a hub route');
+  if(requests.length || errors.length)throw Error('Offline demo requested a network resource or raised a page error: '+errors.join(', '));
+ } finally {
+  await demo.close();
+ }
+}
 (async()=>{
  let server;
  try {
   try {await fetch(url);} catch {server=require('../hub/pkg/server/web_tests/fixture-server.cjs');await new Promise(r=>server.listening?r():server.once('listening',r));}
   let results, performanceResults;
-  if(process.env.GITHUB_ACTIONS==='true') {
+  if(process.env.GITHUB_ACTIONS==='true' || process.env.OMINULL_TEST_BROWSER) {
    const engine=process.env.OMINULL_TEST_BROWSER || 'chromium';
    if(!['chromium','firefox','webkit'].includes(engine))throw Error('Unsupported fixture browser: '+engine);
    const playwright=require('../web-build/node_modules/playwright');
@@ -29,6 +52,8 @@ const url='http://127.0.0.1:18764/?demo=true#/assets';
     await page.goto(url);await page.waitForFunction(()=>window.audit?.state.assets.length>0);
     results=await page.evaluate(suite);
     if(engine==='chromium'){
+     await checkOfflineDemo(browser);
+     results.push({name:'Offline demo shows session attribution and response counts without a hub',pass:true});
      const memory=await require('../hub/pkg/server/web_tests/console-memory.cjs')(page);
      results.push({name:'100 table renders retain no native media queries',pass:true});
      fs.mkdirSync(path.join(root,'build'),{recursive:true});
