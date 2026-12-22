@@ -10,6 +10,8 @@ python3 scripts/test-release-version.py
 (cd hub && go test -race ./... && go vet ./...)
 ```
 
+To exercise the offline export first, run `python3 scripts/export-demo.py` and open the printed file. Select **Log cleanup** in Traffic, inspect its rule in the detail panel and switch to Response to see the read-only summary. The Chromium job repeats this check with the browser offline and the URL flag `demo=false`.
+
 The race suite can exceed Go’s default ten-minute package timeout on a shared runner. [CI](.github/workflows/ci.yml) uses `go test -v -race -timeout=0 ./...` inside its job deadline. Run the console checks separately with Playwright and the browser dependencies installed.
 
 ```bash
@@ -45,8 +47,21 @@ Windows installation and removal still need a disposable Windows machine.
 
 Run `scripts/measure-baseline.sh` after packaging to print byte counts and SHA-256
 digests for the three files in `dist/` matching `VERSION`. This read-only report
-does not build, sign or verify packages. For current performance measurements,
-use the [storage benchmarks](docs/engineering-guide.md#measured-performance-benchmarks).
+does not build, sign or verify packages.
+## Reproduce performance measurements
+
+These benchmarks run on disposable data with the current Go toolchain. Record the commit, CPU, Go version, elapsed time and allocation counts alongside results. Compare the same workload and toolchain on both revisions. The [storage benchmark notes](docs/engineering-guide.md#measured-performance-benchmarks) describe the inputs.
+
+```bash
+(
+  cd hub
+  go version
+  go test -run '^$' -bench 'BenchmarkHeartbeatIngestion|BenchmarkSQLiteEventBatchInsert|BenchmarkResponseGateFailClosed' -benchmem ./pkg/server
+  go test -run '^$' -bench 'BenchmarkFirstSeenDestination|BenchmarkBaselineResolution|BenchmarkServedTelemetryDay' -benchmem ./pkg/storage
+)
+```
+
+To time the complete package lifecycle separately, run `time scripts/test-package-lifecycle.sh` with the three matching packages available.
 
 ## Runtime checks
 
