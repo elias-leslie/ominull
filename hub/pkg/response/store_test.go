@@ -168,6 +168,48 @@ func TestStore_JobLifecycleAndTransitions(t *testing.T) {
 	}
 }
 
+func TestCreateJobKeepsExistingJobOnLookupError(t *testing.T) {
+	t.Parallel()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store, err := NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const key = "step-1"
+	create := func() (*JobRecord, error) {
+		grant := &EndpointGrant{Version: GrantVersion, GrantID: "grant-1", TenantID: "t", EndpointID: "ep", ActionKind: ActionKindScriptExec}
+		return store.CreateJob("t", "ep", ActionKindScriptExec, "op", grant, "{}", key)
+	}
+	first, err := create()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetJobByIdempotencyKey("other", key); !errors.Is(err, ErrJobNotFound) {
+		t.Fatalf("lookup under another tenant: %v", err)
+	}
+	// Force a scan error without preventing an accidental second insert.
+	if _, err := db.Exec("UPDATE response_jobs SET attempt = NULL WHERE id = ?", first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if job, err := create(); err == nil || errors.Is(err, ErrJobNotFound) || job != nil {
+		t.Fatalf("expected lookup failure, got job %v, error %v", job != nil, err)
+	}
+	if _, err := db.Exec("UPDATE response_jobs SET attempt = 0 WHERE id = ?", first.ID); err != nil {
+		t.Fatal(err)
+	}
+	if job, err := create(); err != nil || job == nil || job.ID != first.ID {
+		t.Fatalf("retry did not recover original job: %v", err)
+	}
+	jobs, err := store.ListJobs("t", "ep", 10)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("expected one job, got %d: %v", len(jobs), err)
+	}
+}
+
 // TestStore_CancelOfferedJob: a job offered to an agent that has not acked it
 // is withdrawn outright, and the agent's late ack is refused. Cancelling it
 // used to fail (offered -> cancel_requested is not a transition).

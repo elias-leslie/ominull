@@ -138,8 +138,8 @@ func TestPlaybookRunInOrder(t *testing.T) {
 		if i == 3 && p.Parameters["mode"] != "revert" {
 			t.Fatalf("maintenance mode should end the run: %v", p.Parameters)
 		}
-		if !srv.playbookBusyHosts()["ep-lap"] {
-			t.Fatal("the schedule must leave a machine alone while a playbook runs on it")
+		if busy, err := srv.playbookBusyHosts(); err != nil || !busy["ep-lap"] {
+			t.Fatalf("the schedule must leave a machine alone while a playbook runs on it: %v", err)
 		}
 		if err := srv.responseStore.AcknowledgeJob("default", "ep-lap", offers[0].JobID, offers[0].LeaseID, true, ""); err != nil {
 			t.Fatal(err)
@@ -165,8 +165,32 @@ func TestPlaybookRunInOrder(t *testing.T) {
 			}
 		}
 	}
-	if srv.playbookBusyHosts()["ep-lap"] {
-		t.Fatal("a finished run still holds the machine")
+	if busy, err := srv.playbookBusyHosts(); err != nil || busy["ep-lap"] {
+		t.Fatalf("the machine should be free after the run: %v", err)
+	}
+}
+
+func TestMaintenanceScheduleWaitsForReadablePlaybookHistory(t *testing.T) {
+	t.Parallel()
+	srv := playbookTestServer(t)
+	authorityOf(t, srv)
+	if err := srv.store.SetSetting(playbookRunsSetting, `[{"id":"interrupted"},`); err != nil {
+		t.Fatal(err)
+	}
+	// Saving the settings triggers a schedule pass and adminPut waits for it.
+	w := adminPut(srv, "/api/v1/maintenance/settings", `{"package":"windows-audit","enabled":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("enable audit: %d %s", w.Code, w.Body.String())
+	}
+	if n := finishJobs(t, srv, "ep-lap"); n != 0 {
+		t.Fatalf("scheduled %d jobs without knowing which machines were busy", n)
+	}
+	if err := srv.store.SetSetting(playbookRunsSetting, "[]"); err != nil {
+		t.Fatal(err)
+	}
+	srv.runMaintenanceSchedules(time.Now().UTC())
+	if n := finishJobs(t, srv, "ep-lap"); n != 1 {
+		t.Fatalf("expected the due audit to run after recovery, got %d jobs", n)
 	}
 }
 
@@ -227,8 +251,8 @@ func TestPlaybookWaitsForReadableJob(t *testing.T) {
 	}
 }
 
-func TestPlaybookReusesJobAfterFailedProgressSave(t *testing.T) {
-	t.Parallel()
+func playbookWithFailedProgressSave(t *testing.T) (*Server, string) {
+	t.Helper()
 	srv := playbookTestServer(t)
 	if w := adminDo(srv, http.MethodPut, "/api/v1/maintenance/playbooks", testPlaybook); w.Code != http.StatusOK {
 		t.Fatalf("save: %d %s", w.Code, w.Body.String())
@@ -249,6 +273,12 @@ func TestPlaybookReusesJobAfterFailedProgressSave(t *testing.T) {
 	if n := finishJobs(t, srv, "ep-lap"); n != 1 {
 		t.Fatalf("expected a dispatched job, got %d", n)
 	}
+	return srv, id
+}
+
+func TestPlaybookReusesJobAfterFailedProgressSave(t *testing.T) {
+	t.Parallel()
+	srv, id := playbookWithFailedProgressSave(t)
 	srv.advancePlaybookRuns(time.Now().UTC())
 	if n := finishJobs(t, srv, "ep-lap"); n != 0 {
 		t.Fatalf("replaying pending progress queued %d extra jobs", n)
@@ -261,6 +291,42 @@ func TestPlaybookReusesJobAfterFailedProgressSave(t *testing.T) {
 	steps := srv.playbookRunView(id).Hosts["ep-lap"]
 	if steps[0].Result != "ok" || steps[1].State != "started" {
 		t.Fatalf("did not recover the completed job: %+v", steps)
+	}
+}
+
+func TestPlaybookRecoversCompletedJobAfterWindowEnds(t *testing.T) {
+	t.Parallel()
+	srv, id := playbookWithFailedProgressSave(t)
+	jobs, err := srv.responseStore.ListJobs("default", "ep-lap", 10)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("expected one original job, got %d: %v", len(jobs), err)
+	}
+	original := jobs[0]
+	db := srv.store.DB()
+	if _, err := db.Exec("UPDATE response_jobs SET attempt = NULL WHERE id = ?", original.ID); err != nil {
+		t.Fatal(err)
+	}
+	late := time.Now().UTC().Add(3 * time.Hour)
+	srv.advancePlaybookRuns(late)
+	if run := srv.playbookRunView(id); run.Done || run.Hosts["ep-lap"][0].State != "pending" {
+		t.Fatal("a lookup error was mistaken for a missing job")
+	}
+	if _, err := db.Exec("UPDATE response_jobs SET attempt = ? WHERE id = ?", original.Attempt, original.ID); err != nil {
+		t.Fatal(err)
+	}
+	srv.advancePlaybookRuns(late.Add(playbookTick))
+	run := srv.playbookRunView(id)
+	steps := run.Hosts["ep-lap"]
+	if !run.Done || steps[0].State != "done" || steps[0].JobID != original.ID || steps[0].Result != "ok" {
+		t.Fatalf("did not recover the original result: %+v", steps)
+	}
+	for _, step := range steps[1:] {
+		if step.State != "not_started" || step.JobID != "" {
+			t.Fatalf("unexpected step after expiry: %+v", step)
+		}
+	}
+	if jobs, err := srv.responseStore.ListJobs("default", "ep-lap", 10); err != nil || len(jobs) != 1 {
+		t.Fatalf("expected no late dispatch, got %d jobs: %v", len(jobs), err)
 	}
 }
 

@@ -172,54 +172,10 @@ func (s *Store) CreateJob(tenantID, endpointID string, kind ActionKind, requeste
 
 	now := time.Now().UTC()
 
-	// Check idempotency
 	if idempotencyKey != "" {
-		var existing JobRecord
-		var leaseExp, started, completed, cancelReq sql.NullTime
-		var leaseID, idemp, grantID, resJSON, errCode sql.NullString
-
-		err := s.db.QueryRow(`
-			SELECT id, tenant_id, endpoint_id, kind, requested_by, requested_at, state,
-			       lease_id, lease_expires_at, started_at, completed_at, cancel_requested_at,
-			       attempt, idempotency_key, authorization_grant_id, request_json, result_json, error_code,
-			       created_at, updated_at
-			FROM response_jobs
-			WHERE tenant_id = ? AND idempotency_key = ?
-		`, tenantID, idempotencyKey).Scan(
-			&existing.ID, &existing.TenantID, &existing.EndpointID, &existing.Kind, &existing.RequestedBy, &existing.RequestedAt, &existing.State,
-			&leaseID, &leaseExp, &started, &completed, &cancelReq,
-			&existing.Attempt, &idemp, &grantID, &existing.RequestJSON, &resJSON, &errCode,
-			&existing.CreatedAt, &existing.UpdatedAt,
-		)
-		if err == nil {
-			if leaseID.Valid {
-				existing.LeaseID = leaseID.String
-			}
-			if leaseExp.Valid {
-				existing.LeaseExpiresAt = &leaseExp.Time
-			}
-			if started.Valid {
-				existing.StartedAt = &started.Time
-			}
-			if completed.Valid {
-				existing.CompletedAt = &completed.Time
-			}
-			if cancelReq.Valid {
-				existing.CancelRequestedAt = &cancelReq.Time
-			}
-			if idemp.Valid {
-				existing.IdempotencyKey = idemp.String
-			}
-			if grantID.Valid {
-				existing.AuthorizationGrantID = grantID.String
-			}
-			if resJSON.Valid {
-				existing.ResultJSON = resJSON.String
-			}
-			if errCode.Valid {
-				existing.ErrorCode = errCode.String
-			}
-			return &existing, nil
+		existing, err := s.jobByKeyLocked(tenantID, idempotencyKey)
+		if !errors.Is(err, ErrJobNotFound) {
+			return existing, err
 		}
 	}
 
@@ -725,23 +681,48 @@ func (s *Store) ListJobs(tenantID, endpointID string, limit int) ([]*JobRecord, 
 	return jobs, nil
 }
 
+const selectJob = `
+	SELECT id, tenant_id, endpoint_id, kind, requested_by, requested_at, state,
+	       lease_id, lease_expires_at, started_at, completed_at, cancel_requested_at,
+	       attempt, idempotency_key, authorization_grant_id, request_json, result_json, error_code,
+	       created_at, updated_at
+	FROM response_jobs`
+
 // GetJob retrieves a specific job record with tenant scoping.
 func (s *Store) GetJob(tenantID, jobID string) (*JobRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	j, err := scanJob(s.db.QueryRow(selectJob+" WHERE id = ?", jobID))
+	if err != nil {
+		return nil, err
+	}
+	if tenantID != "" && j.TenantID != tenantID && tenantID != "default" {
+		return nil, ErrTenantMismatch
+	}
+	return j, nil
+}
+
+// GetJobByIdempotencyKey reads a job in any state without creating one on a miss.
+func (s *Store) GetJobByIdempotencyKey(tenantID, key string) (*JobRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tenantID == "" || key == "" {
+		return nil, ErrJobNotFound
+	}
+	return s.jobByKeyLocked(tenantID, key)
+}
+
+func (s *Store) jobByKeyLocked(tenantID, key string) (*JobRecord, error) {
+	return scanJob(s.db.QueryRow(selectJob+" WHERE tenant_id = ? AND idempotency_key = ?", tenantID, key))
+}
+
+func scanJob(row *sql.Row) (*JobRecord, error) {
 	var j JobRecord
 	var leaseExp, started, completed, cancelReq sql.NullTime
 	var leaseID, idemp, grantID, resJSON, errCode sql.NullString
 
-	err := s.db.QueryRow(`
-		SELECT id, tenant_id, endpoint_id, kind, requested_by, requested_at, state,
-		       lease_id, lease_expires_at, started_at, completed_at, cancel_requested_at,
-		       attempt, idempotency_key, authorization_grant_id, request_json, result_json, error_code,
-		       created_at, updated_at
-		FROM response_jobs
-		WHERE id = ?
-	`, jobID).Scan(
+	err := row.Scan(
 		&j.ID, &j.TenantID, &j.EndpointID, &j.Kind, &j.RequestedBy, &j.RequestedAt, &j.State,
 		&leaseID, &leaseExp, &started, &completed, &cancelReq,
 		&j.Attempt, &idemp, &grantID, &j.RequestJSON, &resJSON, &errCode,
@@ -752,10 +733,6 @@ func (s *Store) GetJob(tenantID, jobID string) (*JobRecord, error) {
 			return nil, ErrJobNotFound
 		}
 		return nil, err
-	}
-
-	if tenantID != "" && j.TenantID != tenantID && tenantID != "default" {
-		return nil, ErrTenantMismatch
 	}
 
 	if leaseID.Valid {

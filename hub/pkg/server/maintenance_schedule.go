@@ -159,10 +159,15 @@ func (s *Server) runMaintenanceSchedules(now time.Time) {
 		log.Printf("[!] maintenance schedule: %v", err)
 		return
 	}
+	busy, err := s.playbookBusyHosts()
+	if err != nil {
+		log.Printf("[!] maintenance schedule: cannot read playbook runs: %v", err)
+		return
+	}
 	tenants := map[string][]*storage.Endpoint{}
 	for i := range eps {
 		ep := eps[i]
-		if ep.Status == "retired" {
+		if ep.Status == "retired" || busy[ep.ID] {
 			continue
 		}
 		t := ep.TenantID
@@ -198,7 +203,6 @@ func (s *Server) runTenantMaintenance(tenant string, eps []*storage.Endpoint, no
 		return err
 	}
 	acceptedAll := s.allAcceptedRisks()
-	busy := s.playbookBusyHosts() // a playbook running there has the machine
 	for _, d := range defs {
 		// Maintenance mode is switched on for a while and a restart is a
 		// playbook step; neither runs on a schedule.
@@ -207,7 +211,7 @@ func (s *Server) runTenantMaintenance(tenant string, eps []*storage.Endpoint, no
 		}
 		groups := map[string]*scheduledRun{} // item digest -> run
 		for _, ep := range eps {
-			if !d.Header.RunsOn(ep.OS) || busy[ep.ID] {
+			if !d.Header.RunsOn(ep.OS) {
 				continue
 			}
 			eff := st.Effective(d.Header, ep.ID)

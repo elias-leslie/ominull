@@ -227,18 +227,22 @@ func (s *Server) savePlaybookRuns(runs []*playbookRun) error {
 }
 
 // playbookBusyHosts are the machines a playbook is running on now.
-func (s *Server) playbookBusyHosts() map[string]bool {
+func (s *Server) playbookBusyHosts() (map[string]bool, error) {
 	playbookMu.Lock()
 	defer playbookMu.Unlock()
+	runs, err := s.loadPlaybookRuns()
+	if err != nil {
+		return nil, err
+	}
 	busy := map[string]bool{}
-	for _, r := range s.playbookRuns() {
+	for _, r := range runs {
 		if !r.Done {
 			for ep := range r.Hosts {
 				busy[ep] = true
 			}
 		}
 	}
-	return busy
+	return busy, nil
 }
 
 type playbookRunRequest struct {
@@ -513,61 +517,66 @@ func (s *Server) advancePlaybookRuns(now time.Time) {
 // advancePlaybookHost moves one machine along; true while it has a step left.
 func (s *Server) advancePlaybookHost(run *playbookRun, ep string, steps []*playbookHostStep, now time.Time, changed *bool) bool {
 	for i, st := range steps {
+		var job *response.JobRecord
+		var err error
 		switch st.State {
 		case "done", "not_started":
 			continue
 		case "started":
-			job, err := s.responseStore.GetJob(run.Tenant, st.JobID)
+			job, err = s.responseStore.GetJob(run.Tenant, st.JobID)
 			if errors.Is(err, response.ErrJobNotFound) {
 				st.State, st.Result, *changed = "done", "failed", true
 				continue
 			}
-			if err != nil || job == nil {
-				// This job may still be running. Check again on the next tick.
-				log.Printf("[!] playbook run %s: cannot read step %d on %s: %v", run.ID, i+1, ep, err)
-				return true
-			}
-			pr := derivePackageRun(job, now)
-			if pr.State == "running" || pr.State == "waiting" && now.Before(run.Deadline.Add(packageRunGrace)) {
-				return true
-			}
-			if pr.State == "waiting" {
-				pr.State = "not_run" // offline past the window: its grant has expired
-			}
-			st.State, st.Result, *changed = "done", pr.State, true
-			if run.Steps[i].Reboot && pr.State == "fixed" {
-				end := now
-				if pr.CompletedAt != nil {
-					end = *pr.CompletedAt
+		default:
+			// Keep the key distinct from maintenance run keys so waitLook
+			// follows the whole playbook, including steps still pending.
+			key := fmt.Sprintf("playbook:%s/%s/%d", run.ID, ep, i)
+			if now.Before(run.Deadline) {
+				if i > 0 && steps[i-1].HoldUntil != nil && !s.backFromRestart(ep, *steps[i-1].HoldUntil, now) {
+					return true
 				}
-				hold := end.Add(time.Duration(pr.RestartIn)*time.Second + playbookRestartSettle)
-				st.HoldUntil = &hold
+				job, err = s.responseStore.CreateJob(run.Tenant, ep, response.ActionKindScriptExec, run.Requester, st.Grant, run.Steps[i].Item, key)
+				if err != nil {
+					log.Printf("[!] playbook run %s: step %d on %s not started: %v", run.ID, i+1, ep, err)
+					return true // tried again next tick
+				}
+				st.State, st.JobID, st.Grant, *changed = "started", job.ID, nil, true
+				log.Printf("[*] Playbook run %s: step %d (%s) started on %s.", run.ID, i+1, run.Steps[i].Label, ep)
+				return true
 			}
-			continue
-		}
-		// pending: start it while the grants still live.
-		if !now.Before(run.Deadline) {
-			for _, rest := range steps[i:] {
-				rest.State, rest.Grant = "not_started", nil
+			// Dispatch can succeed before its progress save fails. Once the
+			// window closes, only recover jobs that were already queued.
+			job, err = s.responseStore.GetJobByIdempotencyKey(run.Tenant, key)
+			if errors.Is(err, response.ErrJobNotFound) {
+				st.State, st.Grant, *changed = "not_started", nil, true
+				continue
 			}
-			*changed = true
-			return false
 		}
-		if i > 0 && steps[i-1].HoldUntil != nil && !s.backFromRestart(ep, *steps[i-1].HoldUntil, now) {
+		if err != nil || job == nil {
+			// This job may still be running. Check again on the next tick.
+			log.Printf("[!] playbook run %s: cannot read step %d on %s: %v", run.ID, i+1, ep, err)
 			return true
 		}
-		// A restart or failed progress save can leave this step pending after
-		// its job was queued. Keep the key distinct from regular maintenance
-		// run keys so waitLook still follows the whole playbook.
-		key := fmt.Sprintf("playbook:%s/%s/%d", run.ID, ep, i)
-		job, err := s.responseStore.CreateJob(run.Tenant, ep, response.ActionKindScriptExec, run.Requester, st.Grant, run.Steps[i].Item, key)
-		if err != nil {
-			log.Printf("[!] playbook run %s: step %d on %s not started: %v", run.ID, i+1, ep, err)
-			return true // tried again next tick
+		if st.State != "started" {
+			st.State, st.JobID, st.Grant, *changed = "started", job.ID, nil, true
 		}
-		st.State, st.JobID, st.Grant, *changed = "started", job.ID, nil, true
-		log.Printf("[*] Playbook run %s: step %d (%s) started on %s.", run.ID, i+1, run.Steps[i].Label, ep)
-		return true
+		pr := derivePackageRun(job, now)
+		if pr.State == "running" || pr.State == "waiting" && now.Before(run.Deadline.Add(packageRunGrace)) {
+			return true
+		}
+		if pr.State == "waiting" {
+			pr.State = "not_run" // offline past the window: its grant has expired
+		}
+		st.State, st.Result, *changed = "done", pr.State, true
+		if run.Steps[i].Reboot && pr.State == "fixed" {
+			end := now
+			if pr.CompletedAt != nil {
+				end = *pr.CompletedAt
+			}
+			hold := end.Add(time.Duration(pr.RestartIn)*time.Second + playbookRestartSettle)
+			st.HoldUntil = &hold
+		}
 	}
 	return false
 }
