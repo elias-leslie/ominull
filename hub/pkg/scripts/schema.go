@@ -16,6 +16,12 @@ const (
 	// environment variable (its buffer is 2048 bytes with the NUL). Only a
 	// catalog, which scripts read from the params file, may be longer.
 	MaxParamEnvValueBytes = 2047
+
+	// Both native workers reserve a trailing NUL in the JSON buffers in
+	// script_exec_{linux,windows}.h and response_dispatcher.h.
+	maxAgentParams       = 64
+	maxAgentParamsBytes  = 16*1024 - 1
+	maxAgentPayloadBytes = 64*1024 - 1
 )
 
 var (
@@ -146,6 +152,31 @@ func ValidateSchema(rawJSON string) (*ParameterSchema, error) {
 	return &schema, nil
 }
 
+// ValidateJobSize checks the complete encoded script job, including its source,
+// parameters and metadata. A source that fits in the library may not fit here.
+func ValidateJobSize(encodedBytes int) error {
+	if encodedBytes > maxAgentPayloadBytes {
+		return fmt.Errorf("the encoded script job is %d bytes. Shorten the script or parameters to fit the agent limit of %d bytes", encodedBytes, maxAgentPayloadBytes)
+	}
+	return nil
+}
+
+// ValidateParameterSize measures the same JSON object embedded in a script job.
+// Counting the input strings alone misses quotes, separators and JSON escaping.
+func ValidateParameterSize(values map[string]string) error {
+	if len(values) > maxAgentParams {
+		return fmt.Errorf("%w: agents accept at most %d parameters, got %d", ErrInvalidParameter, maxAgentParams, len(values))
+	}
+	raw, err := json.Marshal(values)
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxAgentParamsBytes {
+		return fmt.Errorf("%w: encoded parameters are %d bytes. Shorten them to fit the agent limit of %d bytes", ErrInvalidParameter, len(raw), maxAgentParamsBytes)
+	}
+	return nil
+}
+
 // ValidateParameters checks caller-supplied parameter values against a declared schema.
 func ValidateParameters(schema *ParameterSchema, values map[string]string) error {
 	totalBytes := 0
@@ -227,5 +258,5 @@ func ValidateParameters(schema *ParameterSchema, values map[string]string) error
 		}
 	}
 
-	return nil
+	return ValidateParameterSize(values)
 }

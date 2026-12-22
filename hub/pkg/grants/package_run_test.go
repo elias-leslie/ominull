@@ -117,6 +117,27 @@ func TestPackageRunRefusesTamperedScripts(t *testing.T) {
 	}
 }
 
+func TestPackageRunChecksAgentSizePerItem(t *testing.T) {
+	auth := newTestAuthority(t)
+	long := strings.Repeat("x", 40000)
+	// The two jobs together exceed the single-job limit, but each fits.
+	first := execItem(t, "first", long, "audit", 300)
+	second := execItem(t, "second", long, "audit", 300)
+	if _, err := auth.Authorize(packageRequest([]string{"ep-a"}, first, second)); err != nil {
+		t.Fatal(err)
+	}
+	escaped := strings.Repeat("&", 1000)
+	params := map[string]string{"a": escaped, "b": escaped, "c": escaped}
+	for want, item := range map[string]string{
+		"encoded parameters": execParams(t, "params", "echo test", params, 300),
+		"encoded script job": execItem(t, "source", strings.Repeat("x", 65536), "audit", 300),
+	} {
+		if _, err := auth.Authorize(packageRequest([]string{"ep-a"}, first, item)); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("expected a size error for %s, got %v", want, err)
+		}
+	}
+}
+
 func TestPackageRunRefusesAmbiguousKeys(t *testing.T) {
 	auth := newTestAuthority(t)
 	item := packageItem(t, "windows-audit", "safe", "audit", 300)

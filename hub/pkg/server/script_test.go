@@ -118,6 +118,23 @@ func TestServer_ScriptsAPI(t *testing.T) {
 	if job.Kind != response.ActionKindScriptExec || job.State != response.StateQueued {
 		t.Fatalf("unexpected script job: %+v", job)
 	}
+
+	// A source that fits in storage can exceed the job limit once encoded.
+	sc, _, err := srv.scriptsStore.CreateScript(tenantID, "large.sh", "", "/bin/sh", strings.Repeat("&", 11000), "", opID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"script_id":%q,"version":1,"endpoint_id":%q}`, sc.ID, endpointID)
+	reqLarge := httptest.NewRequest(http.MethodPost, "/api/v1/scripts/run", strings.NewReader(body))
+	reqLarge.Header = reqRun.Header.Clone()
+	wLarge := httptest.NewRecorder()
+	handler.ServeHTTP(wLarge, reqLarge)
+	if wLarge.Code != http.StatusBadRequest || !strings.Contains(wLarge.Body.String(), "encoded script job") {
+		t.Fatalf("oversized job: %d %s", wLarge.Code, wLarge.Body.String())
+	}
+	if jobs, err := srv.responseStore.ScriptJobs(tenantID, endpointID, sc.ID, 1); err != nil || len(jobs) != 0 {
+		t.Fatalf("expected no queued jobs, got %d: %v", len(jobs), err)
+	}
 }
 
 func TestServer_Scripts_TenantIsolation(t *testing.T) {

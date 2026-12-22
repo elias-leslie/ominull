@@ -321,6 +321,10 @@ func (s *Server) handleScriptsRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "failed to marshal script payload: "+err.Error())
 		return
 	}
+	if err := scripts.ValidateJobSize(len(payloadJSONBytes)); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 
 	// Server-side independent SHA-256 digest recomputation
 	hasher := sha256.New()

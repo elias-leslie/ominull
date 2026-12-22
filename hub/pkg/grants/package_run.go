@@ -236,6 +236,9 @@ func parsePackageItem(raw string) (PackageItem, error) {
 	if again, err := json.Marshal(it.Exec); err != nil || string(again) != raw {
 		return it, errors.New("script payload is not in its canonical form")
 	}
+	if err := scripts.ValidateJobSize(len(raw)); err != nil {
+		return it, err
+	}
 	p := &it.Exec
 	if p.ScriptID == "" || p.ScriptVersion <= 0 || p.Source == "" {
 		return it, errors.New("script payload names no script, version or source")
@@ -268,6 +271,9 @@ func parsePackageItem(raw string) (PackageItem, error) {
 	}
 	if total > 15*1024 {
 		return it, errors.New("script parameters are malformed")
+	}
+	if err := scripts.ValidateParameterSize(p.Parameters); err != nil {
+		return it, err
 	}
 	malformedUnlessCatalog := func(h *scripts.PackageHeader) error {
 		for _, k := range long {
