@@ -124,16 +124,16 @@ static int HubNameAnswers(const char *hosts, const char *ip) {
     fclose(f);
     return 0;
 }
-/* Another program on the host, as an unprivileged process would be. */
-static bool ConnectAsNobody(const char *ip, unsigned port) {
+/* A failed identity switch must not count as a failed connection. */
+static bool CheckNobodyAccess(const char *ip, unsigned port, bool expected) {
     pid_t child = fork();
     if (child == 0) {
         if (setgid(65534) != 0 || setuid(65534) != 0) _exit(2);
-        _exit(ConnectPeer(ip, port) ? 0 : 1);
+        _exit(ConnectPeer(ip, port) == expected ? 0 : 1);
     }
     int status = 0;
-    if (child < 0 || waitpid(child, &status, 0) != child) return true;
-    return !(WIFEXITED(status) && WEXITSTATUS(status) == 1);
+    return child > 0 && waitpid(child, &status, 0) == child &&
+           WIFEXITED(status) && WEXITSTATUS(status) == 0;
 }
 static int FollowsAMovedHub(const char *oldIP, const char *newIP, const char *hosts) {
     LINUX_AGENT_CONFIG config;
@@ -145,18 +145,22 @@ static int FollowsAMovedHub(const char *oldIP, const char *newIP, const char *ho
     CHECK(EnforcementBuild("iptables", true, &appliedHubTargets, empty, 0, empty, 0, empty, 0, NULL, 0));
     known = appliedIsolated = true;
     CHECK(ConnectPeer(oldIP, 9003) && !ConnectPeer(newIP, 9003));
+    CHECK(CheckNobodyAccess(oldIP, 9003, false));
     FollowHubAddress(&config);          /* the same answer changes nothing */
     CHECK(ConnectPeer(oldIP, 9003) && !ConnectPeer(newIP, 9003));
     CHECK(HubNameAnswers(hosts, newIP) == 0);
     FollowHubAddress(&config);
     CHECK(appliedHubTargets.count == 2 && !strcmp(appliedHubTargets.addresses[1], newIP));
-    /* The old hole stays in case the answer was wrong; the new one is the agent's. */
+    /* Both routes stay open only to the service UID. */
     CHECK(ConnectPeer(newIP, 9003) && ConnectPeer(oldIP, 9003));
     CHECK(!ConnectPeer(newIP, 9004));
-    CHECK(!ConnectAsNobody(newIP, 9003) && ConnectAsNobody(oldIP, 9003));
+    CHECK(CheckNobodyAccess(newIP, 9003, false));
+    CHECK(CheckNobodyAccess(oldIP, 9003, false));
     known = appliedIsolated = false;
     memset(&appliedHubTargets, 0, sizeof(appliedHubTargets));
     Cleanup();
+    CHECK(CheckNobodyAccess(oldIP, 9003, true));
+    CHECK(CheckNobodyAccess(newIP, 9003, true));
     return 0;
 }
 int main(int argc, char **argv) {
@@ -167,6 +171,10 @@ int main(int argc, char **argv) {
           current.st_ino != initial.st_ino);
     CHECK(ConnectPeer(argv[1], 9003) && ConnectPeer(argv[2], 9003));
     CHECK(ConnectPeer(argv[1], 9004) && ConnectPeer(argv[2], 9004));
+    if (argc == 5) {
+        CHECK(CheckNobodyAccess(argv[1], 9003, true));
+        CHECK(CheckNobodyAccess(argv[3], 9003, true));
+    }
     puts("Precondition: four reachable services inside isolated namespaces");
     atexit(Cleanup);
     OMINULL_HUB_TARGETS hub = {0};
@@ -188,7 +196,7 @@ int main(int argc, char **argv) {
     if (argc == 5) {
         /* argv[4] is the file mounted over this namespace's /etc/hosts. */
         CHECK(FollowsAMovedHub(argv[1], argv[3], argv[4]) == 0);
-        puts("An isolated host's hub hole follows the hub's new address, for the agent alone");
+        puts("Only the service UID can reach the original and moved hub during isolation");
     }
     EnforcementBuild("ip6tables", true, &hub, allowed, 1, allowed, 1, empty, 0,
                      NULL, 0);

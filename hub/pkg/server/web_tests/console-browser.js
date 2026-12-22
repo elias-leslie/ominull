@@ -60,7 +60,7 @@
  });
  await check('Narrow Assets keeps sorting and page selection accessible', async () => {
   const frame=document.createElement('iframe');
-  frame.style.cssText='width:320px;height:720px;position:fixed;left:-2000px';
+  frame.style.cssText='width:320px;height:720px;position:fixed;top:0;left:0;border:0';
   frame.src='/?demo=true#/assets';
   try {
    const loaded=new Promise(resolve=>frame.onload=resolve);
@@ -71,9 +71,22 @@
    for(let i=0;i<40&&!doc.querySelector('.assets-table tr.row');i++) await wait();
    assert(doc.querySelector('.assets-table tr.row'),'No asset rows at phone width');
    assert(doc.querySelector('.assets-table thead input').offsetWidth,'Page selection is hidden');
-   sort().focus(); sort().click();
-   assert(doc.activeElement===sort() && sort().closest('th').getAttribute('aria-sort')!=='none','Last seen sort lost focus');
-   assert(doc.documentElement.scrollWidth<=frame.clientWidth && sort().getBoundingClientRect().right<=frame.clientWidth,'Sort is off screen');
+   // The previous check leaves focus in the parent. Enter the phone frame
+   // first so Firefox can move focus to the control inside it.
+   const phone=frame.contentWindow;
+   phone.focus();
+   sort().focus();
+   assert(doc.activeElement===sort(),'Last seen sort could not receive focus');
+   for (const direction of ['ascending','descending']) {
+    sort().click();
+    // WebKit scrolls the refocused header into view at paint. Measure the
+    // visible frame after that paint without forcing a scroll in the test.
+    await new Promise(resolve=>phone.requestAnimationFrame(()=>phone.requestAnimationFrame(resolve)));
+    assert(doc.activeElement===sort(),'Last seen sort lost focus');
+    assert(sort().closest('th').getAttribute('aria-sort')===direction,'Expected Last seen '+direction);
+    const bounds=sort().getBoundingClientRect();
+    assert(doc.documentElement.scrollWidth<=frame.clientWidth && bounds.left>=0 && bounds.right<=frame.clientWidth,'Sort is off screen');
+   }
   } finally { frame.remove(); }
  });
  await check('Assets filter bar toggles filters, keeps agent scope exclusive, and the strip stops repeating them', async () => {
