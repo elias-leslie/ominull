@@ -189,13 +189,23 @@ type playbookRun struct {
 	Hosts      map[string][]*playbookHostStep `json:"hosts"`
 }
 
-func (s *Server) playbookRuns() []*playbookRun {
+// A new run must never overwrite earlier runs after a failed read.
+func (s *Server) loadPlaybookRuns() ([]*playbookRun, error) {
+	raw, err := s.store.GetSetting(playbookRunsSetting)
+	if err != nil || raw == "" {
+		return nil, err
+	}
 	var out []*playbookRun
-	if raw, err := s.store.GetSetting(playbookRunsSetting); err == nil && raw != "" {
-		if err := json.Unmarshal([]byte(raw), &out); err != nil {
-			log.Printf("[!] Ignoring unreadable playbook runs: %v", err)
-			return nil
-		}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (s *Server) playbookRuns() []*playbookRun {
+	out, err := s.loadPlaybookRuns()
+	if err != nil {
+		log.Printf("[!] Cannot read playbook runs: %v", err)
 	}
 	return out
 }
@@ -446,8 +456,14 @@ func (s *Server) handlePlaybookRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	playbookMu.Lock()
-	runs := append(s.playbookRuns(), run)
-	err = s.savePlaybookRuns(runs)
+	runs, err := s.loadPlaybookRuns()
+	if err != nil {
+		playbookMu.Unlock()
+		log.Printf("[!] Cannot add a playbook run: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, "the existing playbook runs could not be read")
+		return
+	}
+	err = s.savePlaybookRuns(append(runs, run))
 	playbookMu.Unlock()
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "the run could not be saved: "+err.Error())

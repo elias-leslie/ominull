@@ -170,6 +170,29 @@ func TestPlaybookRunInOrder(t *testing.T) {
 	}
 }
 
+func TestPlaybookDoesNotOverwriteUnreadableHistory(t *testing.T) {
+	t.Parallel()
+	srv := playbookTestServer(t)
+	if w := adminDo(srv, http.MethodPut, "/api/v1/maintenance/playbooks", testPlaybook); w.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", w.Code, w.Body.String())
+	}
+	const history = `[{"id":"earlier-run"},`
+	if err := srv.store.SetSetting(playbookRunsSetting, history); err != nil {
+		t.Fatal(err)
+	}
+	authorityOf(t, srv)
+	w := postAdmin(srv, "/api/v1/maintenance/playbooks/run", `{"playbook_id":"weekly-tidy","endpoint_ids":["ep-lap"]}`)
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), "existing playbook runs") {
+		t.Fatalf("run with unreadable history: %d %s", w.Code, w.Body.String())
+	}
+	if got, err := srv.store.GetSetting(playbookRunsSetting); err != nil || got != history {
+		t.Fatalf("the saved history was lost: %v", err)
+	}
+	if n := finishJobs(t, srv, "ep-lap"); n != 0 {
+		t.Fatalf("queued %d jobs without a saved run", n)
+	}
+}
+
 func TestPlaybookWaitsForReadableJob(t *testing.T) {
 	t.Parallel()
 	srv := playbookTestServer(t)
