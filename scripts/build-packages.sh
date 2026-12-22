@@ -111,6 +111,7 @@ make_deb() {
         install -m 0755 "${ctl}" "${root}/usr/bin/ominullctl"
     fi
     install -m 0644 "${ROOT_DIR}/LICENSE" "${root}/usr/share/doc/${package}/LICENSE"
+    install -m 0644 "${ROOT_DIR}/NOTICE" "${root}/usr/share/doc/${package}/NOTICE"
     # Pre-Depends, not Depends: dpkg checks it before unpacking, so a host with
     # an older libc refuses the package instead of getting a binary that cannot
     # start (Depends is only checked at configure, after the files are in place).
