@@ -1,6 +1,6 @@
 # AI-agent egress: which session made a connection, and what may it reach
 
-Traffic shows the agent session behind a connection. Agent rules (Traffic, **Rules**) say what should happen to it: allow, flag or block.
+Traffic shows the agent session behind a connection. On a connected hub, authorized operators can use **Traffic → Rules** to set allow, flag or block decisions. The [read-only demo](https://elias-leslie.github.io/portfolio/console/?demo=true#/traffic?mark=agent) shows the verdict on a sample conversation. Select **Log cleanup** to inspect it. Rule editing is unavailable in the public demo.
 
 ## How a connection gets its session
 

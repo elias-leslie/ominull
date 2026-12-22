@@ -28,6 +28,12 @@ async function checkOfflineDemo(browser) {
   await demo.locator('button[data-section="response"]').click();
   await demo.locator('#view .attn').first().waitFor({state:'visible'});
   if(await demo.locator('#view a[href^="/"]').count())throw Error('Offline demo links to a hub route');
+  for(const section of ['response','forensics','policy']){
+   if(section!=='response')await demo.locator('button[data-section="'+section+'"]').click();
+   await demo.locator('body[data-section="'+section+'"] #view button').first().waitFor({state:'attached'});
+   const actions=demo.locator('#view button:enabled').filter({hasText:/^(new script|collect forensics…?|sync feeds…?|release)$/i});
+   if(await actions.count())throw Error('Offline '+section+' offers a live action: '+await actions.first().textContent());
+  }
   if(requests.length || errors.length)throw Error('Offline demo requested a network resource or raised a page error: '+errors.join(', '));
  } finally {
   await demo.close();
