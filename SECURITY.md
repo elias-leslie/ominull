@@ -5,9 +5,11 @@
 Please report suspected vulnerabilities using
 [GitHub's private vulnerability reporting](https://github.com/elias-leslie/ominull/security/advisories/new).
 
-Include:
+Include these details in a private report.
 
-- affected component (hub, Linux agent, Windows agent, packaging, or router collector) and version
+- affected component (hub, Linux or Windows agent, Rust input library in
+  `agent/hubinput`, screen components in `screen/`, packaging or router collector)
+  and version
 - reproduction steps or proof of concept
 - expected impact
 - any known workaround or mitigation
@@ -31,6 +33,9 @@ updates as security-sensitive.
 
 ### Trust boundaries
 
+- The Debian hub package starts plain HTTP at `:9999` on all interfaces.
+  Restrict access before installation and use HTTPS for remote management.
+  See the [private lab setup](docs/project-guide.md#install-the-hub).
 - The hub authenticates operators with protected admin/session identities and
   agents with unique per-device credentials. It can additionally require
   endpoint client certificates issued by its local CA.
@@ -41,17 +46,20 @@ updates as security-sensitive.
   manager without placing enrollment material in a URL or service argument.
 - The release public key is compiled into agents. The private signing key is
   kept outside the repository, the hub, and CI.
-- Isolation state is persisted and returned by authenticated heartbeat. Agents
-  reconcile it locally and report enforcement readiness and outcome.
+- The hub persists desired isolation state. Agents check signed instructions
+  and report what they applied. The shipped agents support signed response
+  only for `default`. Check the [response prerequisites and feature
+  settings](docs/project-guide.md#response-readiness) before relying on it.
 
 ### Credentials
 
-Keep admin keys, legacy tenant keys, device credentials, certificates, and
-deployment values outside the repository. Prefer an admin-key file with mode
-`0600`; command-line credentials are visible in local process metadata. Do not
+Keep admin keys, tenant keys, device credentials, certificates and
+deployment values outside the repository. Use protected credential files.
+Command-line credentials are visible in local process metadata. Do not
 put secrets in logs, fixtures, issue text, package metadata, or shell history.
-Legacy shared tenant-key authentication exists only during an explicit migration
-and must be disabled after retained agents adopt unique device credentials.
+
+Machine routes reject shared tenant keys for agent authentication. Each
+endpoint needs a unique device credential. The migration period has ended.
 
 ### Enforcement truth
 

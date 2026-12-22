@@ -1,57 +1,43 @@
 # Host authority, lock levels and signed jobs
 
-Some machines must not take orders from the hub alone: the workstation and the Proxmox host. On them an
-administrator sets a lock level (capability ceiling) at the host, and may pin a **host authority**: Ed25519 keys
-held outside OmniNull. Where a host authority is pinned, scripts run only on grants it signed (under any level); the
-hub carries those grants and never signs them.
+A **capability ceiling** limits which actions the agent will accept on a host.
+A **host authority** is a separate set of Ed25519 public keys pinned by the
+host administrator for script jobs. The hub signs ordinary actions in its
+own process. The agent enforces local restrictions even when a hub signature
+is valid. See the [response threat model](RESPONSE_THREAT_MODEL_AND_TRUSTED_ORIGIN.md).
 
-Since 2026-10-24 the hub signs ordinary hub actions on the first request, with no owner approval
-(docs/RESPONSE_THREAT_MODEL_AND_TRUSTED_ORIGIN.md section 2.4). For these two machines the lock level and the host
-authority are therefore the part that holds against a compromised hub or a leaked admin key: the agent refuses
-what they forbid even when the response key signed it.
+The shipped agents support signed response for the `default` tenant. The
+hub's [remote administration routes are disabled by default](project-guide.md#response-readiness).
+The agent still understands host-authority grants, but the former external
+signer and delivery route have retired. The current hub cannot supply a
+host-authority script grant. A pin therefore blocks ordinary hub script
+jobs. It does not, by itself, restrict terminal or screen sessions.
 
-Current state (2026-11-08): the workstation and the Proxmox host pin keys, but the signer retired with Nightshift, so no
-script grant can reach them. Each pin now works as a lock on script jobs only: the hub can't run those there, and they run
-as root outside it (the daily `scripts/posture-collect.sh` does for the baseline). Other hub-signed actions still verify
-against the response key, so only the lock level limits them: at `engagement` the workstation still takes terminal sessions and
-`ominullctl exec`. The pins stay on purpose. Removing one on the workstation would hand the hub script rights on it too.
-
-Agents from 1.8.81 implement everything here. Code: `agent/include/agent_trust.h` (ceilings, host files, offer
-checks, report), `agent/include/response_canonical.h` (grant bytes), `agent/include/response_dispatcher.h` (grant
-parsing, replay cache), `hub/pkg/response/dto.go` (grant bytes).
+The agent checks these rules in [agent_trust.h](../agent/include/agent_trust.h).
+The [dispatcher](../agent/include/response_dispatcher.h) handles job parsing
+and replay state.
 
 ## Lock levels (capability ceiling)
 
-Set at the host, never by the hub: `ominulld --capability-ceiling LEVEL` as root (Linux) or
-`ominulld.exe --capability-ceiling LEVEL` as Administrator (Windows), then restart the agent. `none` removes
-the ceiling. An unknown level is refused (exit 1) and nothing is written; an unreadable ceiling file reads as
-`monitor`. The ceiling caps the hub-signed capability manifest: an action needs both.
+The ceiling is local to the host. An unreadable ceiling file counts as
+`monitor`. An action must be allowed by both the ceiling and the signed
+capability manifest. The table describes the maximum permissions for each
+level, subject to the other checks above.
 
-| Level | Allows | Use |
-|---|---|---|
-| `monitor` | agent updates | hosts that must never be cut off |
-| `isolate` | isolation, mesh quarantine, evidence collection, updates | |
-| `signed-scripts` | `isolate` plus scripts, and scripts only while a host-authority key is pinned | a machine with a signer (none exists now) |
-| `monitor-signed-scripts` | evidence collection, updates, and scripts only while a host-authority key is pinned; no isolation | a hypervisor with a signer (none exists now; isolating it would cut its management and leave its guests running) |
-| `respond` | everything except scripts | |
-| `engagement` | everything | the workstation |
+| Level | Allowed capabilities |
+|---|---|
+| `monitor` | Agent updates |
+| `isolate` | Isolation, mesh quarantine, evidence collection and updates |
+| `signed-scripts` | `isolate` plus host-authority scripts |
+| `monitor-signed-scripts` | Evidence collection, updates and host-authority scripts |
+| `respond` | All capabilities except scripts |
+| `engagement` | All capabilities |
 
-Terminal and remote screen are refused by the agent under `monitor`, `isolate`, `signed-scripts` and
-`monitor-signed-scripts`. The hub refuses those requests itself, from the machine's latest trust report, before the
-hub signs: a terminal under those levels, hub-signed scripts (one-off, maintenance, playbook) under `monitor`, `isolate`
-and `respond`, under `(monitor-)signed-scripts` without a host authority, and on any host that pins one (those take
-scripts only by hand over SSH; the hub carries none); remote screen has its own preflight. The agent's refusal stays the real guard. The
-same goes for an endpoint's profile: a manifest without `script` (such as `respond`) is refused up front, and a scheduled
-package there queues nothing and shows as blocked with that reason, because the agent drops such an offer without a word. The
-hub's per-machine "remote access off" setting (docs/REMOTE_SCREEN.md §7) refuses them
-on the hub side as well; set it for the same machines.
-
-Capability names (manifest and ceiling): `update`, `isolate`, `mesh`, `collect`, `script`, `terminal`, `screen`.
-Under `signed-scripts` and `monitor-signed-scripts` the manifest must still carry `script`, so the endpoint's hub profile must
-carry it (a profile change, signed by the hub on the first request); the ceiling then cuts it down. The workstation uses `engagement`. A hypervisor the
-hub keeps monitor-only uses `monitor-scripts` (collect, script and update; no isolate, mesh, terminal or screen). That
-profile adds no isolation, so it stands while monitor-only stays set; `engagement` on a monitor-only host is narrowed
-straight back to `monitor`.
+The capability names are `update`, `isolate`, `mesh`, `collect`, `script`,
+`terminal` and `screen`. The hub uses a machine's last trust report to flag
+blocked requests and scheduled packages. The agent checks every offer
+locally. A separate per-machine [remote access setting](REMOTE_SCREEN.md)
+can also block terminal and screen sessions at the hub.
 
 ## Host authority files
 
@@ -70,12 +56,10 @@ them alone. Restart the agent after changing them.
 - `ed25519` is the raw 32-byte public key in hex. `id` must equal the lowercase hex SHA-256 of those 32 bytes (the
   `signer_key_id` grants carry); a key whose id is not its fingerprint, a duplicate id, or any malformed entry
   makes the whole file unusable.
-- `role`: `tap` grants may run any script; `auto` grants only allow-listed packages. `tap` is only the wire name of
-  the any-script role (from the time Nightshift's approve page asked the owner for a tap); nobody taps now and the
-  value stays `tap` in files, trust reports and `operator_id`.
+- The `tap` role covers scripts and the `auto` role covers only listed
+  packages. The legacy role names remain part of the wire format.
 - **Fails closed**: once `host_authority.json` exists, scripts take only host-authority grants. If the file is
-  unreadable, fails the owner check or is malformed, no key loads and every script is refused until it is fixed or
-  removed. Removing the file returns scripts to the hub's response key (subject to the ceiling).
+  unreadable, fails the owner check or is malformed, no key loads and every script is refused.
 
 `host_auto_allow.json`, at most 16 packages:
 
@@ -111,10 +95,9 @@ bytes); `u32`/`i64` = big-endian two's complement.
 | 14 | | hex signer_key_id |
 
 V3 is V2 with `job_id` (the hub job the grant is for) after the nonce. JSON form: the V2 fields plus `"job_id"`.
-A pinned test vector (both encoders check it): grant_id `g-1`, tenant `default`, endpoint `ep-1`, kind
-`script_exec`, digest `AB`×32, operator `nightshift:tap`, empty session, issued 1760000000, expires 1760000600,
-nonce `00FF`, job `job-1`, signer `cd`×32 gives the bytes in `hub/pkg/server/signed_jobs_test.go`
-(`grantV3Golden`).
+The V3 fixture (`want3`) lives in [the agent's canonical encoding test](../agent/tests/test_response_canonical.c).
+See the [agent encoder](../agent/include/response_canonical.h) and
+[hub encoder](../hub/pkg/response/dto.go) for the corresponding field order.
 
 Agent checks on a response offer (`Trust_OfferRefusal`, then `Trust_OfferGrantRefusal`):
 
@@ -127,8 +110,9 @@ Agent checks on a response offer (`Trust_OfferRefusal`, then `Trust_OfferGrantRe
   `"parameters"` and `"source"` must each occur exactly once in the payload text;
 - everything else verifies against the pinned OmniNull response key.
 
-A refused offer gets no ack and no result; the reason is the trust report's `refused`. The OmniNull authority
-still signs V2; it can move to V3 once the fleet runs 1.8.81.
+A refused offer has no acknowledgment or job result. Check `refused` in the
+trust report. The hub issues V2 grants. V3 remains in the agent verifier
+for grants bound to an individual job.
 
 ### Replay cache
 

@@ -15,14 +15,14 @@ audience, time claims, key, and explicit Ominull operator mapping are checked.
 
 Enrollment creates a unique per-endpoint `omd_...` credential and device CA
 certificate. The credential binds agent routes to one endpoint and tenant. A
-direct native mTLS certificate, when offered, must name that same endpoint. A
-retained shared tenant-key request is accepted only during explicit migration;
-the updated agents automatically switch to unique credentials.
+direct native mTLS certificate, when offered, must name that same endpoint.
+Agent authentication with a shared tenant key returns HTTP 401. There is no
+migration switch. Enroll each retained agent for its own credential.
 
 Retired endpoints keep telemetry, certificates, and audit history. Late
 heartbeats are rejected and cannot revive them. Credential listing never returns
-secret material; rotation revokes the old credential, and revocation stops the
-endpoint.
+secret material. Rotation revokes the old credential, and revocation ends
+access with that credential.
 
 ## Release identity
 
@@ -30,6 +30,26 @@ Each Debian package and MSI has a detached ECDSA signature and SHA-256 digest.
 The agent verifies both against the public key compiled into its release. Hub
 artifact serving requires the sidecars. Package registration is reported apart
 from compiled version so a copied binary cannot look native.
+
+## Signed response
+
+The packaged agents accept a release-signed trust bundle for **`default`**
+only. This restriction applies to signed actions even when enrollment for
+another tenant succeeds. The setup wizard checks traffic separately and can
+finish with a warning about the response keys.
+
+The release signer uses [the existing bundle script](../scripts/sign-trust-bundle.sh)
+for the `default` tenant with the authorized hub and
+[signing configuration](RELEASE.md#signing). Keep the private release key
+off the hub. The agent verifies the signature using its embedded release
+public key before pinning the response, automatic isolation and policy keys.
+An unsigned or mismatched bundle cannot establish new trust.
+
+Check **Default client response keys** in hub diagnostics, then verify the
+individual machine's latest report under **Access and lock**. A signed
+bundle on the hub alone does not demonstrate that the endpoint accepted it.
+See [response readiness](project-guide.md#response-readiness) for the
+separate feature gate and [host authority](HOST_AUTHORITY.md) for local limits.
 
 ## Containment and preservation
 

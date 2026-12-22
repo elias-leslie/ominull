@@ -3,7 +3,7 @@
 [Project overview](../README.md)
 
 Commands and source paths are relative to the repository root unless stated otherwise.
-This guide retains operating detail; dated/versioned examples do not establish current runtime acceptance.
+See [verification records](PRODUCTION_READINESS.md) for the scope of testing.
 
 Ominull is a Linux and Windows endpoint telemetry, detection, and containment
 hub. The hub embeds the operator console and SQLite store. Agents use signed
@@ -29,10 +29,17 @@ Supported products:
 
 ## Install the hub
 
-Use a Debian-family systemd host on site or in a private cloud network.
-Use the verified release package after signing and bundling. A development
-build alone lacks the signed agent downloads. Keep management access private.
-The tunnel and DNS records for a hosted deployment are operator-managed.
+Use a Debian-family systemd host and a verified release package that includes
+the signed agent downloads. A development build alone lacks these downloads.
+
+> **Before installing**, use an isolated private lab or restrict inbound access
+> with a firewall. The package starts plain HTTP on **all interfaces**
+> (`OMINULL_LISTEN=:9999`). Opening the loopback URL below does not limit the
+> listener. Keep TCP 9999 private and use HTTPS for remote management.
+
+For a lab that will exercise signed response, use the **`default` tenant**.
+The shipped agents accept trust bundles only for that tenant. Enrollment and
+traffic verification alone do not establish [response readiness](#response-readiness).
 
 ```bash
 # Replace RELEASE_VERSION with the version of the verified package.
@@ -46,8 +53,8 @@ protected local setup-token file. The database, grant keys (`/var/lib/ominull/gr
 device PKI, release artifacts, backups, and operator configuration survive an
 upgrade, remove, reinstall, or hub purge. Purge is never a database delete.
 
-Open `http://127.0.0.1:9999/setup` locally, through a private port forward to
-the hub, or use the configured HTTPS console origin with `/setup`.
+Open `http://127.0.0.1:9999/setup` on the hub or through a private port forward.
+If the HTTPS console is configured, open `/setup` on that origin.
 Enter the token in the page. The token is accepted in a POST body only,
 exchanged for a short-lived HTTP-only setup session, and consumed once. It is
 never put in a URL, service argument, package field, or log. Generate a new
@@ -84,6 +91,29 @@ The hub does not forward DNS or bind a DHCP listener. Router telemetry supplies
 leases, DNS observations, and optional DHCPv4 fingerprints without putting the
 hub in the client network path. See [router collection](../scripts/router/README.md).
 
+## Response readiness
+
+The setup wizard can verify an agent's traffic while reporting a warning
+about its trust bundle. Before relying on containment, check the following.
+
+1. Confirm that the endpoint belongs to `default`. Other tenant IDs can scope
+   enrollment and records, but the released Linux and Windows agents refuse
+   bundles for them.
+2. Check **Default client response keys** in the hub diagnostics. The release
+   signer must sign the current default bundle through the
+   [trust bundle workflow](TRUST_FABRIC.md#signed-response).
+3. Open **Access and lock** on the machine and check a fresh trust report for
+   the pinned keys and effective capabilities. Review the isolation baseline
+   and arrange an independent local recovery path before testing containment.
+
+The hub exposes isolation and release separately from its unreleased features.
+Response jobs, evidence, terminal, screen, scripts, maintenance, posture and
+vulnerability routes default to **off**. An authenticated request to a
+disabled route returns HTTP 404. The hub setting is
+`OMINULL_ENABLE_UNRELEASED_RESPONSE` (default `false`), also available as
+`--enable-unreleased-response`. The setting controls route availability.
+Operator permissions, agent capabilities and signed authorization still apply.
+
 ## Network, TLS, and identity
 
 Ominull works fully on a LAN. Cloudflare is an
@@ -96,9 +126,7 @@ Use separate hostnames for the console and agent transport. The console may
 use OIDC or Cloudflare Access. The agent hostname must pass requests to the
 hub without an interactive Access redirect. Each agent authenticates with its
 own Ominull device credential; shared Cloudflare service tokens are not used.
-The supported Cloudflare path uses free-tier Tunnel and Access capabilities. It
-does not require Enterprise, BYOCA, Access mTLS, Workers, Spectrum, or paid
-load balancing.
+The operator manages tunnel routing, DNS and Access configuration.
 
 The hub's device CA issues a client certificate per endpoint. A device
 credential is the steady-state REST proof. A directly connected native client
@@ -124,8 +152,16 @@ provider cannot keep the console and agent routes separate, use LAN mode.
 The console listener (`:8443`) sends HSTS and never asks for a client certificate, so
 operators stay clear of the agent listener's client-certificate rules on `:9443`. Serve it
 with `OMINULL_CONSOLE_TLS_CERT` and `OMINULL_CONSOLE_TLS_KEY`, or with a leaf from the hub
-CA for `OMINULL_CONSOLE_HOSTNAME`; for that one, export the root with `sudo ominullctl
-console export-ca --out ca.crt` and add it to each operator machine's trust store.
+CA for `OMINULL_CONSOLE_HOSTNAME`. For a hub-issued certificate, export the
+public CA certificate on the packaged hub and verify it before adding it to
+the operator machine's trust store.
+
+```bash
+sudo ominullctl console export-ca --path /opt/ominull/bin/certs/ca.crt --out ca.crt
+```
+
+If the hub uses a custom binary directory, use its `certs/ca.crt` path.
+The hub does not provision or renew public certificates through ACME.
 
 Download prepared scripts through a trusted console session. Self-issued
 installers carry the public hub CA and verify the agent URL against it. A
@@ -167,7 +203,8 @@ ominullctl enrol push --platform linux --sudo --role server ops@linux-host
 ominullctl enrol push --platform windows admin@windows-host
 ```
 
-Use `--tenant-id` and `--location` for a particular client and site. Push
+Use `--tenant-id` and `--location` to scope enrollment to a client and site.
+Signed response requires [the default tenant](#response-readiness). Push
 creates its own single-use invitation for the remote hostname. If interrupted,
 check the endpoint, profile and local service before retrying. An empty Linux
 package placeholder can be retried. A working identity requires an explicit
@@ -190,11 +227,10 @@ put enrollment material in a URL, command argument, package property, or log.
 Each successful redemption creates a unique `omd_...` device credential and a
 matching endpoint certificate. Linux stores them under `/etc/ominull`; Windows
 stores them under protected `C:\ProgramData\Ominull`. Heartbeats send the
-credential in `X-Ominull-Device-Credential`. The old shared tenant-key path is
-available only during an explicit migration setting for retained 1.7.x agents;
-the updated native agent automatically adopts its unique credential, then the
-old path can be disabled. Credential listing never returns secret material;
-rotation returns the new secret once, and revocation stops the endpoint.
+credential in `X-Ominull-Device-Credential`. Shared tenant keys are rejected
+for agent authentication (HTTP 401). Older agents need individual enrollment.
+Credential listing hides secret material. Rotation returns the new secret
+once, and revocation ends access with that credential.
 
 ## First incident checks
 
@@ -204,11 +240,7 @@ rotation returns the new secret once, and revocation stops the endpoint.
 - Review the machine’s recent flows. Repeated observations of a local service
   can share a minute row with a representative client port. Use the original
   finding for its specific port. Counts, bytes and loss are retained.
-- Check **Access and lock** for the signed trust bundle and the agent’s pinned
-  keys. A new client needs the release signer to run
-  `scripts/sign-trust-bundle.sh TENANT` with the authorized hub and signing
-  configuration. See [trust fabric](TRUST_FABRIC.md). Evidence jobs and remote
-  response routes are separately disabled by default.
+- Confirm [response readiness](#response-readiness) for the selected machine.
 - Review the isolation baseline and recovery path. After isolation or release,
   wait for a fresh matching agent report. A saved hub request or an old report
   cannot prove current enforcement. A hub restart clears in-memory trust reports.
@@ -228,8 +260,13 @@ agent package owns `/opt/ominull/bin/ominulld` and one systemd service. The MSI
 owns `ominulld`, user-mode WFP recovery, the `ominulld` service registration,
 and Windows Installer metadata. Package upgrades preserve enrolled identity;
 downgrades are refused. Remove stops and unregisters the package service.
-Purge is explicit and removes only that package's private endpoint files; hub
-database, PKI, release, and backup data are preserved.
+Linux agent purge removes the agent configuration, credentials, certificates
+and update cache. Neither purge nor Windows identity removal guarantees a
+fresh trust state. Local files such as `trust.pin`, `trust.epoch` and
+`capability.ceiling` can survive. Before moving a machine between hubs,
+review [retained trust state](RELEASE.md#trust-state-after-uninstall) with
+the host administrator. A mismatched pin can
+prevent signed response even after successful re-enrollment.
 
 Windows agents self-update with `msiexec` only after checking the package digest
 and the release key pinned in the binary. Linux machines take updates from
@@ -243,7 +280,7 @@ authoritative.
 `ominullctl --help` lists every command; `ominullctl help remote` and `ominullctl help screen` explain
 remote commands and screen sessions. Locally on the hub, `sudo ominullctl setup-token [--rotate]` and
 `setup-status` are the recovery tools. For fleet work it reads `OMINULL_HUB_URL`, `OMINULL_API_KEY_FILE`
-and `OMINULL_HUB_CA`. Production values live in the private operations brief. Never commit credentials.
+and `OMINULL_HUB_CA`. Keep deployment values and credentials outside the repository.
 
 Protected operator routes use the admin key, a signed console session, native OIDC session, or
 verified Cloudflare Access assertion. Tenant routes remain tenant-scoped. Agent routes use a unique
@@ -265,8 +302,9 @@ Routes: `rg -n 'HandleFunc' hub/pkg/server/server.go`; each handler's comment ho
 
 ## Remote admin
 
-Terminal, screen, scripts, maintenance packages and playbooks stay on every platform and
-are one separate part of the code: `hub/pkg/{terminal,screen,scripts}`, the `terminal_`,
+Terminal, screen, scripts, maintenance packages and playbooks are
+[disabled by default](#response-readiness). The implementation spans
+`hub/pkg/{terminal,screen,scripts}`, the `terminal_`,
 `screen_`, `script_`, `maintenance_`, `playbooks`, `software_catalog` and `data_inventory`
 files in `hub/pkg/server`, `screen/`, and the `terminal_`, `screen_`, `script_`, `forensics_`,
 `software_inventory_` and `data_inventory_` headers in `agent/include`. Detection never imports
@@ -278,12 +316,9 @@ The hub pushes its paging alerts and its health to Aico (the owner's Needs you a
 feed. Aico calls back on two routes behind the relay key (`X-API-Key`, `nsa_` prefix; an admin issues or rotates it with
 `POST /api/v1/aico/relay-key`): `POST /api/v1/aico/alerts/verdict` and `GET /api/v1/aico/agent-builds`.
 
-Set it up as a fleet administrator (not a tenant administrator):
-
-```sh
-curl -s -X POST -H "X-API-Key: $ADMIN_KEY" -H 'Content-Type: application/json' \
-  -d '{"url":"http://<aico LAN IPv4>:<port>/api/ominull/push"}' https://hub/api/v1/integrations/aico
-```
+Fleet administrators can configure this optional integration through
+`POST /api/v1/integrations/aico` with a JSON `url` field. Use an authenticated
+client and keep credentials out of shell history and process arguments.
 
 The URL must be `http://` with a private or loopback IPv4 address, a port and exactly the path `/api/ominull/push`.
 The first save makes the push key (`onp_` plus 64 hex characters) and records `since`, so alerts older than that are
@@ -310,8 +345,9 @@ What is pushed (a body of `{"notices": [...], "rows": [...]}`, at most 50 of eac
   section that recovered, a key taken off the retired list) is sent once more as `ok`, "Resolved: the OmniNull hub no
   longer reports this", with no `next_run`, so it never shows late (setting `aico_push_rows` lists the rows Aico
   shows). Per-item findings fold into one row per family (`ominull.run`, `ominull.decisions`, `ominull.compliance`) with the worst state.
-- **Retired release keys.** Setting `retired_release_keys` (JSON `[{"id","clean_from"}]`, default
-  `[{"id":"1932669bb5871af4","clean_from":"1.8.71"}]`) gives one row `ominull.builds.<id>` per key: `warn` naming up to
+- **Retired release keys.** The `retired_release_keys` setting lists a key ID
+  (`id`) and first unaffected version (`clean_from`) for each retired key.
+  Each key has one row `ominull.builds.<id>` with `warn` naming up to
   six enrolled, not retired agents (offline ones included) whose build is older than `clean_from` or unreadable,
   else `ok`.
 
