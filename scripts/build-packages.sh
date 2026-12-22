@@ -5,20 +5,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DIST_DIR="${ROOT_DIR}/dist"
 BUILD_DIR="${ROOT_DIR}/build"
-VERSION="${OMINULL_RELEASE_VERSION:-$(tr -d '[:space:]' < "${ROOT_DIR}/VERSION")}"
+# Both agents report the versions compiled from source. Check the package
+# label against those sources before removing any previous release artifacts.
+VERSION="${OMINULL_RELEASE_VERSION:-$("${SCRIPT_DIR}/version.sh" show)}"
+"${SCRIPT_DIR}/version.sh" check "${VERSION}"
 # shellcheck source=lib/native-sign.sh
 . "${SCRIPT_DIR}/lib/native-sign.sh"
-
-case "${VERSION}" in
-    ''|*[!0-9.]*|.*|*.)
-        echo "[-] Invalid release version: ${VERSION}" >&2
-        exit 1
-        ;;
-esac
-if ! [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    echo "[-] Release version must be major.minor.patch: ${VERSION}" >&2
-    exit 1
-fi
 
 for tool in x86_64-w64-mingw32-gcc go cargo dpkg-deb wixl msiinfo objdump; do
     command -v "${tool}" >/dev/null || {

@@ -6,23 +6,32 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION_FILE="${ROOT_DIR}/VERSION"
 
-canonical() { tr -d '[:space:]' < "${VERSION_FILE}"; }
+canonical() { sed 's/^[[:space:]]*//;s/[[:space:]]*$//' "${VERSION_FILE}"; }
+is_version() { [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
 
 version_sites() {
     cat <<SITES
-hub bundled agent|hub/cmd/main.go|(?<=defaultAgentVersion = ")[0-9]+\.[0-9]+\.[0-9]+
-linux agent|agent/linux/main.c|(?<=OMINULL_LINUX_AGENT_VERSION ")[0-9]+\.[0-9]+\.[0-9]+
-windows agent|agent/include/agent.h|(?<=OMINULL_AGENT_VERSION ")[0-9]+\.[0-9]+\.[0-9]+
+hub bundled agent|hub/cmd/main.go|defaultAgentVersion =
+linux agent|agent/linux/main.c|#define OMINULL_LINUX_AGENT_VERSION
+windows agent|agent/include/agent.h|#define OMINULL_AGENT_VERSION
 SITES
 }
 
 cmd_check() {
     local want status=0
     want="$(canonical)"
-    while IFS='|' read -r label file pattern; do
+    if ! is_version "${want}"; then
+        echo "[-] VERSION must be major.minor.patch." >&2
+        return 1
+    fi
+    if [ "$#" -gt 0 ] && [ "$1" != "${want}" ]; then
+        echo "[-] Requested release '$1' differs from VERSION (${want}). Run scripts/version.sh bump <version> before packaging a new release." >&2
+        return 1
+    fi
+    while IFS='|' read -r label file prefix; do
         [ -n "${label}" ] || continue
         local got
-        got="$(grep -Pom1 "${pattern}" "${ROOT_DIR}/${file}" || true)"
+        got="$(sed -nE "s/^[[:space:]]*${prefix} \"([^\"]*)\".*/\1/p" "${ROOT_DIR}/${file}")"
         if [ "${got}" != "${want}" ]; then
             echo "  [-] ${label} (${file}): ${got:-<not found>} != ${want}"
             status=1
@@ -40,24 +49,24 @@ cmd_check() {
 
 cmd_bump() {
     local new="$1" old
-    if ! printf '%s' "${new}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    if ! is_version "${new}"; then
         echo "[-] Version must be major.minor.patch (got '${new}')" >&2
         exit 1
     fi
     old="$(canonical)"
     printf '%s\n' "${new}" > "${VERSION_FILE}"
 
-    sed -i "s/defaultAgentVersion = \"${old}\"/defaultAgentVersion = \"${new}\"/" "${ROOT_DIR}/hub/cmd/main.go"
-    sed -i "s/OMINULL_LINUX_AGENT_VERSION \"${old}\"/OMINULL_LINUX_AGENT_VERSION \"${new}\"/" "${ROOT_DIR}/agent/linux/main.c"
-    sed -i "s/OMINULL_AGENT_VERSION \"[0-9.]\+\"/OMINULL_AGENT_VERSION \"${new}\"/" "${ROOT_DIR}/agent/include/agent.h"
+    while IFS='|' read -r _ file prefix; do
+        sed -E -i "s/^([[:space:]]*${prefix} )\"[^\"]*\"/\1\"${new}\"/" "${ROOT_DIR}/${file}"
+    done < <(version_sites)
 
     echo "[+] Bumped Ominull ${old} -> ${new}"
     cmd_check
 }
 
 case "${1:-show}" in
-    show) canonical; echo ;;
-    check) cmd_check ;;
+    show) canonical ;;
+    check) shift; cmd_check "$@" ;;
     bump) cmd_bump "${2:?usage: version.sh bump <version>}" ;;
-    *) echo "usage: version.sh [show|check|bump <version>]" >&2; exit 1 ;;
+    *) echo "usage: version.sh [show|check [expected-version]|bump <version>]" >&2; exit 1 ;;
 esac

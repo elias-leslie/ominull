@@ -24,7 +24,12 @@ jobs:
       - name: Verify every version site matches VERSION
         run: |
           chmod +x ./scripts/version.sh
-          ./scripts/version.sh check
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            ./scripts/version.sh check "${GITHUB_REF#refs/tags/v}"
+          else
+            ./scripts/version.sh check
+          fi
+          python3 scripts/test-release-version.py
 
       - name: Release HTTP headers and frozen-cohort regression tests
         run: |
@@ -257,7 +262,7 @@ jobs:
           assert properties["ProductName"] == "Ominull Agent"
           assert properties["ProductVersion"] == version
           files = {row["File"]: row for row in table("File")}
-          for file_id in ("AgentExe", "WfpExe"):
+          for file_id in ("AgentExe", "WfpExe", "ScreenHelperExe"):
               assert int(files[file_id]["FileSize"]) > 0
           print(f"Verified Linux and Windows package identities and MSI payloads for {version}")
           PY
